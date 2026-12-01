@@ -4,7 +4,8 @@ from app.models.profile import CandidateProfile, Education, Skill, CandidateSkil
 from app.models.resume import Resume, ResumeVersion
 from app.models.audit import AuditLog
 from app.models.job import JobSource, Job, JobSourcePosting, JobSkill, DiscoveryRun
-
+from app.services.connectors.base import BaseConnector, RawJobPosting, ConnectorSourceConfig
+from app.services.connectors.greenhouse import GreenhouseConnector
 __all__ = [
     "Base",
     "User",
@@ -22,4 +23,8 @@ __all__ = [
     "JobSourcePosting",
     "JobSkill",
     "DiscoveryRun",
+    "BaseConnector", 
+    "RawJobPosting", 
+    "ConnectorSourceConfig",
+    "GreenhouseConnector",
 ]
