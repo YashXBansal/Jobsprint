@@ -43,7 +43,7 @@ def test_lever_successful_global_retrieval():
 
     transport = httpx.MockTransport(handler)
     connector = LeverConnector(transport=transport)
-    config = ConnectorSourceConfig(ats_provider="lever", company_name="Company", board_identifier="company") # default global
+    config = ConnectorSourceConfig(ats_provider="lever", company_name="Company", board_identifier="company")
     postings = connector.fetch_postings(config)
 
     assert len(postings) == 1
@@ -56,7 +56,6 @@ def test_lever_successful_global_retrieval():
     assert postings[0].workplace_type_raw == "remote"
     assert postings[0].is_prospect is False
     
-    # Salary assertions
     assert postings[0].salary_min == Decimal("150000")
     assert postings[0].salary_max == Decimal("200000")
     assert postings[0].salary_currency == "USD"
@@ -121,25 +120,21 @@ def test_lever_salary_recognition_and_edge_cases():
     postings = connector.fetch_postings(config)
 
     assert len(postings) == 4
-    # Monthly salary
     assert postings[0].salary_min == Decimal("5000.50")
     assert postings[0].salary_max == Decimal("7000.00")
     assert postings[0].salary_currency == "EUR"
     assert postings[0].salary_period == "monthly"
 
-    # Unknown interval -> salary_period is None, min/currency parsed
     assert postings[1].salary_min == Decimal("4000")
     assert postings[1].salary_max is None
     assert postings[1].salary_currency == "GBP"
     assert postings[1].salary_period is None
 
-    # Missing salary
     assert postings[2].salary_min is None
     assert postings[2].salary_max is None
     assert postings[2].salary_currency is None
     assert postings[2].salary_period is None
 
-    # Invalid salary numbers -> graceful fallback to None
     assert postings[3].salary_min is None
     assert postings[3].salary_max is None
 
@@ -199,6 +194,77 @@ def test_lever_invalid_root_response_type():
     with pytest.raises(ConnectorValidationError) as exc_info:
         connector.fetch_postings(config)
     assert "root must be a JSON array" in str(exc_info.value)
+
+
+def test_lever_invalid_json():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content="invalid json content {{{",
+        )
+
+    transport = httpx.MockTransport(handler)
+    connector = LeverConnector(transport=transport)
+
+    config = ConnectorSourceConfig(
+        ats_provider="lever",
+        company_name="Co",
+        board_identifier="co",
+    )
+
+    with pytest.raises(ConnectorValidationError) as exc_info:
+        connector.fetch_postings(config)
+
+    assert "Malformed JSON response" in str(exc_info.value)
+
+def test_lever_normal_and_edge_cases():
+    payload = [
+        {
+            "id": "edge-1",
+            "text": "Edge Job 1",
+            "hostedUrl": "https://jobs.lever.co/co/edge-1",
+            "categories": {
+                "commitment": "Part-time",
+                "location": "London, UK",
+                "team": "Engineering",
+            },
+            "workplaceType": "hybrid",
+            "description": "<p>Hybrid part-time role.</p>",
+            "descriptionPlain": "Hybrid part-time role.",
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    transport = httpx.MockTransport(handler)
+    connector = LeverConnector(transport=transport)
+
+    config = ConnectorSourceConfig(
+        ats_provider="lever",
+        company_name="Co",
+        board_identifier="co",
+    )
+
+    postings = connector.fetch_postings(config)
+
+    assert len(postings) == 1
+
+    posting = postings[0]
+
+    assert posting.external_job_id == "edge-1"
+    assert posting.title == "Edge Job 1"
+    assert posting.source_url == "https://jobs.lever.co/co/edge-1"
+
+    assert posting.employment_type_raw == "Part-time"
+    assert posting.workplace_type_raw == "hybrid"
+    assert posting.location_raw == "London, UK"
+
+    assert posting.description_html == "<p>Hybrid part-time role.</p>"
+    assert posting.description_text == "Hybrid part-time role."
+
+    assert posting.raw_payload["categories"]["team"] == "Engineering"
+    assert posting.is_prospect is False
 
 
 def test_lever_missing_required_posting_id():

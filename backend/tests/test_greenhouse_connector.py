@@ -86,6 +86,30 @@ def test_greenhouse_missing_board_identifier():
         connector.fetch_postings(config)
 
 
+def test_greenhouse_invalid_board_identifier():
+    requested_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(404, json={"error": "Board not found"})
+
+    transport = httpx.MockTransport(handler)
+    connector = GreenhouseConnector(transport=transport)
+
+    config = ConnectorSourceConfig(
+        ats_provider="greenhouse",
+        company_name="Stripe",
+        board_identifier="invalid!board#id",
+    )
+
+    with pytest.raises(ConnectorHttpError) as exc_info:
+        connector.fetch_postings(config)
+
+    assert exc_info.value.status_code == 404
+    assert len(requested_urls) == 1
+    assert "invalid%21board%23id" in requested_urls[0]
+
+
 def test_greenhouse_invalid_json():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content="Not JSON")
