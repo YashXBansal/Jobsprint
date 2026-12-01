@@ -23,3 +23,5 @@ backend/storage/*
 .DS_Store
 Thumbs.db
 *.db
+
+/backend/test_jobsprint.db
