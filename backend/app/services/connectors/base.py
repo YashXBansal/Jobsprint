@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import List, Optional, Dict, Any, Callable
 import time
@@ -13,6 +14,7 @@ class ConnectorSourceConfig:
     ats_provider: str
     company_name: str
     board_identifier: str
+    api_region: str = "global"
 
 
 @dataclass
@@ -28,6 +30,10 @@ class RawJobPosting:
     employment_type_raw: Optional[str] = None
     workplace_type_raw: Optional[str] = None
     requisition_id: Optional[str] = None
+    salary_min: Optional[Decimal] = None
+    salary_max: Optional[Decimal] = None
+    salary_currency: Optional[str] = None
+    salary_period: Optional[str] = None
     is_prospect: bool = False
     raw_payload: Dict[str, Any] = field(default_factory=dict)
 
@@ -80,13 +86,11 @@ class BaseConnector(ABC):
     def _parse_retry_after(self, retry_header: Optional[str]) -> Optional[float]:
         if not retry_header:
             return None
-        # 1. Try parsing as delta-seconds integer/float, clamped to a minimum of 0.0
         try:
             val = float(retry_header)
             return max(0.0, val)
         except ValueError:
             pass
-        # 2. Try parsing as HTTP-date (RFC 7231)
         try:
             dt = parsedate_to_datetime(retry_header)
             now_dt = datetime.now(timezone.utc)

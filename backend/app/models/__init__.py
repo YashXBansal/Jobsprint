@@ -6,6 +6,8 @@ from app.models.audit import AuditLog
 from app.models.job import JobSource, Job, JobSourcePosting, JobSkill, DiscoveryRun
 from app.services.connectors.base import BaseConnector, RawJobPosting, ConnectorSourceConfig
 from app.services.connectors.greenhouse import GreenhouseConnector
+from app.services.connectors.lever import LeverConnector
+
 __all__ = [
     "Base",
     "User",
@@ -27,4 +29,5 @@ __all__ = [
     "RawJobPosting", 
     "ConnectorSourceConfig",
     "GreenhouseConnector",
+    "LeverConnector",
 ]
