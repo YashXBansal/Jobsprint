@@ -52,6 +52,9 @@ class CandidateProfile(Base, UUIDMixin, TimestampMixin):
     projects = relationship("Project", back_populates="profile", cascade="all, delete-orphan", order_by="Project.display_order")
     certifications = relationship("Certification", back_populates="profile", cascade="all, delete-orphan")
     resumes = relationship("Resume", back_populates="profile", cascade="all, delete-orphan")
+    location_preferences = relationship(
+        "CandidateLocationPreference", back_populates="profile", cascade="all, delete-orphan"
+    )
 
 
 class Education(Base, UUIDMixin):

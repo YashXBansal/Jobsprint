@@ -3,7 +3,12 @@ from app.models.user import User
 from app.models.profile import CandidateProfile, Education, Skill, CandidateSkill, Project, Certification
 from app.models.resume import Resume, ResumeVersion
 from app.models.audit import AuditLog
-from app.models.job import JobSource, Job, JobSourcePosting, JobSkill, DiscoveryRun
+from app.models.job import (
+    JobSource, Job, JobSourcePosting, JobSkill, DiscoveryRun,
+    SourceExecutionLease, TransactionalOutbox, GeographicPlace,
+    GeographicPlaceAlias, GeographicRegion, GeographicRegionMembership,
+    JobSourcePostingLocation, JobSourcePostingRemoteEligibility, CandidateLocationPreference
+)
 from app.services.connectors.base import BaseConnector, RawJobPosting, ConnectorSourceConfig
 from app.services.connectors.greenhouse import GreenhouseConnector
 from app.services.connectors.lever import LeverConnector
@@ -26,6 +31,15 @@ __all__ = [
     "JobSourcePosting",
     "JobSkill",
     "DiscoveryRun",
+    "SourceExecutionLease",
+    "TransactionalOutbox",
+    "GeographicPlace",
+    "GeographicPlaceAlias",
+    "GeographicRegion",
+    "GeographicRegionMembership",
+    "JobSourcePostingLocation",
+    "JobSourcePostingRemoteEligibility",
+    "CandidateLocationPreference",
     "BaseConnector", 
     "RawJobPosting", 
     "ConnectorSourceConfig",
