@@ -1,0 +1,44 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import { apiFetch } from "@/lib/api";
+import { CandidateProfile } from "@/types";
+import { ResumeUploadZone } from "@/components/profile/ResumeUploadZone";
+import { ProfileEditor } from "@/components/profile/ProfileEditor";
+
+export default function ProfilePage() {
+  const [profile, setProfile] = useState<CandidateProfile | null>(null);
+
+  useEffect(() => {
+    apiFetch<CandidateProfile>("/profile")
+      .then(setProfile)
+      .catch(console.error);
+  }, []);
+
+  if (!profile) {
+    return (
+      <div className="text-sm text-slate-400">
+        Loading verified candidate profile...
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-semibold text-slate-100">
+          Candidate Profile — Source of Truth
+        </h1>
+        <p className="text-xs text-slate-400 mt-0.5">
+          All AI matching, tailored resumes, and application answers draw
+          strictly from these verified records.
+        </p>
+      </div>
+
+      <ResumeUploadZone
+        onSuccess={(_, updatedProfile) => setProfile(updatedProfile)}
+      />
+      <ProfileEditor profile={profile} onUpdated={setProfile} />
+    </div>
+  );
+}
