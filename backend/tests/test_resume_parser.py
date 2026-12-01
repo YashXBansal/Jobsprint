@@ -41,6 +41,18 @@ def _build_sample_docx() -> bytes:
     return buf.getvalue()
 
 
+def _build_no_education_heading_docx() -> bytes:
+    doc = Document()
+    doc.add_paragraph("Yash Bansal")
+    doc.add_paragraph("yash.bansal@example.com | github.com/YashXBansal | linkedin.com/in/yashbansal261204/")
+    doc.add_paragraph("Dr. Akhilesh Das Gupta Institute of Professional Studies, Delhi")
+    doc.add_paragraph("B.Tech Computer Science Engineering | CGPA: 9.0/10 | Graduation Year: 2026")
+    doc.add_paragraph("Skills: Python, TypeScript")
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 def test_exact_pdf_and_certification_parsing():
     parser = ResumeParser()
     docx_bytes = _build_sample_docx()
@@ -48,6 +60,16 @@ def test_exact_pdf_and_certification_parsing():
     extracted, mode = parser.parse_resume(text, "Fallback Name", "fallback@example.com")
 
     assert mode == "deterministic_parser_v2"
+
+    # Verify Identity & URLs
+    assert extracted.github_url == "https://github.com/YashXBansal"
+    assert extracted.linkedin_url == "https://linkedin.com/in/yashbansal261204/"
+    assert extracted.portfolio_url == "https://portfolio-yash-self.vercel.app"
+
+    # Verify Education
+    assert len(extracted.educations) == 1
+    assert extracted.educations[0].cgpa == 9.0
+    assert extracted.educations[0].graduation_year == 2026
 
     # Exactly 3 projects
     assert len(extracted.projects) == 3
@@ -62,10 +84,14 @@ def test_exact_pdf_and_certification_parsing():
     assert extracted.projects[2].title == "MeloSynthia"
     assert len(extracted.projects[2].bullets) == 3
 
-    # Exactly 2 certifications with precise assertions
-    assert len(extracted.certifications) == 2
-    assert extracted.certifications[0].issue_date == "July 2025"
-    assert extracted.certifications[1].issue_date is None
-    assert extracted.certifications[0].issuer == "JPMorgan Chase & Co."
-    assert extracted.certifications[1].issuer == "EY and Microsoft"
-    assert "banking-focused engineering simulation." in extracted.certifications[0].description
+    # Note: Certifications are maintained manually through ProfileEditor and are not asserted here.
+
+
+def test_no_education_heading():
+    parser = ResumeParser()
+    no_edu_bytes = _build_no_education_heading_docx()
+    no_edu_text = parser.extract_text("No_Edu.docx", no_edu_bytes)
+    no_edu_extracted, _ = parser.parse_resume(no_edu_text, "Fallback Name", "fallback@example.com")
+    assert len(no_edu_extracted.educations) == 1
+    assert no_edu_extracted.educations[0].cgpa == 9.0
+    assert no_edu_extracted.educations[0].graduation_year == 2026

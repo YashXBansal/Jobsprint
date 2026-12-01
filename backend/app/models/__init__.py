@@ -3,6 +3,7 @@ from app.models.user import User
 from app.models.profile import CandidateProfile, Education, Skill, CandidateSkill, Project, Certification
 from app.models.resume import Resume, ResumeVersion
 from app.models.audit import AuditLog
+from app.models.job import JobSource, Job, JobSourcePosting, JobSkill, DiscoveryRun
 
 __all__ = [
     "Base",
@@ -16,4 +17,9 @@ __all__ = [
     "Resume",
     "ResumeVersion",
     "AuditLog",
+    "JobSource",
+    "Job",
+    "JobSourcePosting",
+    "JobSkill",
+    "DiscoveryRun",
 ]
