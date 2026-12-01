@@ -7,6 +7,7 @@ from app.models.job import JobSource, Job, JobSourcePosting, JobSkill, Discovery
 from app.services.connectors.base import BaseConnector, RawJobPosting, ConnectorSourceConfig
 from app.services.connectors.greenhouse import GreenhouseConnector
 from app.services.connectors.lever import LeverConnector
+from app.services.connectors.ashby import AshbyConnector
 
 __all__ = [
     "Base",
@@ -30,4 +31,5 @@ __all__ = [
     "ConnectorSourceConfig",
     "GreenhouseConnector",
     "LeverConnector",
+    "AshbyConnector",
 ]
