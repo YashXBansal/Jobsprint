@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional, List, Dict, Any
-from sqlalchemy import String, Text, Integer, Numeric, Boolean, ForeignKey, UniqueConstraint, CheckConstraint, Index, DateTime, func, text
+from sqlalchemy import String, Text, Integer, BigInteger, Numeric, Boolean, ForeignKey, UniqueConstraint, CheckConstraint, Index, DateTime, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, UUIDMixin, TimestampMixin
@@ -239,7 +239,8 @@ class GeographicPlace(Base, UUIDMixin):
     latitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(9, 6), nullable=True)
     longitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(9, 6), nullable=True)
     geonames_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    is_curated: Mapped[bool] = mapped_column(Boolean,nullable=False,server_default=text("false"),default=False,)
+    population: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    is_curated: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
@@ -251,13 +252,13 @@ class GeographicPlace(Base, UUIDMixin):
     candidate_preferences = relationship("CandidateLocationPreference", back_populates="place", cascade="all, delete-orphan")
 
     __table_args__ = (
+        UniqueConstraint("identity_key", name="uq_geographic_places_identity_key"),
         UniqueConstraint("geonames_id", name="uq_geographic_places_geonames_id"),
-        UniqueConstraint("identity_key",name="uq_geographic_places_identity_key",),
         CheckConstraint("place_type IN ('country', 'subdivision', 'city', 'district')", name="ck_geographic_places_type"),
+        CheckConstraint("population IS NULL OR population >= 0", name="ck_geographic_places_population_non_negative"),
         Index("ix_geographic_places_country_norm_name", "country_code", "normalized_name"),
         Index("ix_geographic_places_parent_id", "parent_place_id"),
     )
-
 
 class GeographicPlaceAlias(Base, UUIDMixin):
     __tablename__ = "geographic_place_aliases"
@@ -266,14 +267,38 @@ class GeographicPlaceAlias(Base, UUIDMixin):
     alias_name: Mapped[str] = mapped_column(String(120), nullable=False)
     normalized_alias: Mapped[str] = mapped_column(String(120), nullable=False)
     language_code: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
-    is_curated: Mapped[bool] = mapped_column(Boolean,nullable=False,server_default=text("false"),default=False,)
+    geonames_alternate_name_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    source: Mapped[str] = mapped_column(String(30), nullable=False, server_default=text("'geonames'"), default="geonames")
+    is_preferred: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    is_short: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    is_colloquial: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    is_historic: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    valid_from: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    valid_to: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    is_curated: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+
     place = relationship("GeographicPlace", back_populates="aliases")
 
     __table_args__ = (
-        UniqueConstraint("place_id", "normalized_alias", name="uq_place_alias_normalized"),
+        UniqueConstraint("place_id", "normalized_alias", "language_code", name="uq_place_alias_norm_lang_code"),
+        CheckConstraint("source IN ('geonames', 'iso', 'curated', 'legacy')", name="ck_place_alias_source"),
+        Index(
+            "ix_uq_place_alias_norm_null_lang",
+            "place_id",
+            "normalized_alias",
+            unique=True,
+            postgresql_where=text("language_code IS NULL"),
+            sqlite_where=text("language_code IS NULL"),
+        ),
+        Index(
+            "ix_uq_alias_geonames_alt_id",
+            "geonames_alternate_name_id",
+            unique=True,
+            postgresql_where=text("geonames_alternate_name_id IS NOT NULL"),
+            sqlite_where=text("geonames_alternate_name_id IS NOT NULL"),
+        ),
         Index("ix_geographic_place_aliases_norm", "normalized_alias"),
     )
-
 
 class GeographicRegion(Base, UUIDMixin):
     __tablename__ = "geographic_regions"
