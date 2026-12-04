@@ -229,6 +229,7 @@ class TransactionalOutbox(Base, UUIDMixin):
 class GeographicPlace(Base, UUIDMixin):
     __tablename__ = "geographic_places"
 
+    identity_key: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     normalized_name: Mapped[str] = mapped_column(String(120), nullable=False)
     place_type: Mapped[str] = mapped_column(String(30), nullable=False)
@@ -238,6 +239,7 @@ class GeographicPlace(Base, UUIDMixin):
     latitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(9, 6), nullable=True)
     longitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(9, 6), nullable=True)
     geonames_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    is_curated: Mapped[bool] = mapped_column(Boolean,nullable=False,server_default=text("false"),default=False,)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
@@ -250,6 +252,7 @@ class GeographicPlace(Base, UUIDMixin):
 
     __table_args__ = (
         UniqueConstraint("geonames_id", name="uq_geographic_places_geonames_id"),
+        UniqueConstraint("identity_key",name="uq_geographic_places_identity_key",),
         CheckConstraint("place_type IN ('country', 'subdivision', 'city', 'district')", name="ck_geographic_places_type"),
         Index("ix_geographic_places_country_norm_name", "country_code", "normalized_name"),
         Index("ix_geographic_places_parent_id", "parent_place_id"),
@@ -263,7 +266,7 @@ class GeographicPlaceAlias(Base, UUIDMixin):
     alias_name: Mapped[str] = mapped_column(String(120), nullable=False)
     normalized_alias: Mapped[str] = mapped_column(String(120), nullable=False)
     language_code: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
-
+    is_curated: Mapped[bool] = mapped_column(Boolean,nullable=False,server_default=text("false"),default=False,)
     place = relationship("GeographicPlace", back_populates="aliases")
 
     __table_args__ = (
@@ -283,6 +286,7 @@ class GeographicRegion(Base, UUIDMixin):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
     memberships = relationship("GeographicRegionMembership", back_populates="region", cascade="all, delete-orphan")
+    posting_locations = relationship("JobSourcePostingLocation",back_populates="region",)
     candidate_preferences = relationship("CandidateLocationPreference", back_populates="region", cascade="all, delete-orphan")
 
     __table_args__ = (
@@ -318,23 +322,34 @@ class JobSourcePostingLocation(Base, UUIDMixin):
 
     posting_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("job_source_postings.id", ondelete="CASCADE"), nullable=False)
     place_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("geographic_places.id", ondelete="RESTRICT"), nullable=True)
+    region_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True),ForeignKey("geographic_regions.id", ondelete="RESTRICT"),nullable=True,)
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     resolution_status: Mapped[str] = mapped_column(String(30), nullable=False, server_default="unresolved", default="unresolved")
     ordinal: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
-
+    resolution_metadata: Mapped[dict] = mapped_column(JSONType,nullable=False,server_default="{}",default=dict,)
     posting = relationship("JobSourcePosting", back_populates="posting_locations")
     place = relationship("GeographicPlace", back_populates="posting_locations")
-
+    region = relationship("GeographicRegion", back_populates="posting_locations")
     __table_args__ = (
-        CheckConstraint("resolution_status IN ('resolved', 'unresolved', 'ambiguous')", name="ck_posting_loc_resolution_status"),
-        CheckConstraint("ordinal >= 0", name="ck_posting_loc_ordinal"),
         CheckConstraint(
-            "(resolution_status = 'resolved' AND place_id IS NOT NULL) OR "
-            "(resolution_status IN ('unresolved', 'ambiguous') AND place_id IS NULL)",
-            name="ck_posting_loc_resolution_place_consistency",
+            "resolution_status IN ('resolved', 'unresolved', 'ambiguous')",
+            name="ck_posting_loc_resolution_status",
+        ),
+        CheckConstraint(
+            "ordinal >= 0",
+            name="ck_posting_loc_ordinal",
+        ),
+        CheckConstraint(
+            "(resolution_status = 'resolved' AND "
+            "((place_id IS NOT NULL AND region_id IS NULL) OR "
+            "(place_id IS NULL AND region_id IS NOT NULL))) OR "
+            "(resolution_status IN ('unresolved', 'ambiguous') "
+            "AND place_id IS NULL AND region_id IS NULL)",
+            name="ck_posting_loc_resolution_consistency",
         ),
         Index("ix_posting_locations_posting_id", "posting_id"),
         Index("ix_posting_locations_place_id", "place_id"),
+        Index("ix_posting_locations_region_id", "region_id"),
     )
 
 
