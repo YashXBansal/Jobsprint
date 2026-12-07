@@ -3,8 +3,15 @@
 from pathlib import Path
 from unittest.mock import patch
 import pytest
+import zipfile
 
-from app.services.geonames.parsers import parse_countries, parse_admin1_divisions, CountryRecord, Admin1Record
+from app.services.geonames.parsers import (
+    parse_countries,
+    parse_admin1_divisions,
+    CountryRecord,
+    Admin1Record,
+    parse_populated_places,
+)
 from app.services.geonames.exceptions import MalformedDatasetError, GeographicDatasetError
 
 
@@ -416,3 +423,186 @@ def test_parse_admin1_geographic_error_chain_preserved(tmp_path: Path):
             raise original_exc
     assert exc_info.value is original_exc
     assert isinstance(exc_info.value.__cause__, ValueError)
+
+def _write_populated_places_zip(tmp_path: Path, rows: list[str]) -> Path:
+    """Create a test cities500 ZIP archive."""
+    archive_path = tmp_path / "cities500.zip"
+
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("cities500.txt", "\n".join(rows) + "\n")
+
+    return archive_path
+
+
+def test_parse_populated_places_valid_record(tmp_path: Path):
+    """Test parsing a valid populated-place record from cities500.zip."""
+
+    row = (
+        "1234567\tMünchen\tMunich\tMunchen\t"
+        "48.1372\t11.5756\tP\tPPLA\tDE\t\t"
+        "02\t09162\t09162000\t\t1488202\t"
+        "519\t519\tEurope/Berlin\t2026-12-06"
+    )
+
+    archive_path = _write_populated_places_zip(tmp_path, [row])
+
+    with parse_populated_places(
+        archive_path,
+        valid_country_codes={"DE"},
+    ) as records:
+        parsed = list(records)
+
+    assert len(parsed) == 1
+
+    record = parsed[0]
+
+    assert record.geoname_id == 1234567
+    assert record.name == "München"
+    assert record.ascii_name == "Munich"
+    assert str(record.latitude) == "48.1372"
+    assert str(record.longitude) == "11.5756"
+    assert record.feature_class == "P"
+    assert record.feature_code == "PPLA"
+    assert record.country_code == "DE"
+    assert record.admin1_code == "02"
+    assert record.population == 1488202
+
+def _valid_populated_place_fields() -> list[str]:
+    return [
+        "1234567", "München", "Munich", "Munchen",
+        "48.1372", "11.5756", "P", "PPLA", "DE",
+        "", "02", "09162", "09162000", "",
+        "1488202", "519", "519", "Europe/Berlin",
+        "2026-12-06",
+    ]
+
+
+@pytest.mark.parametrize(
+    "field_index,invalid_value,match_text",
+    [
+        (0, "not-an-id", "geonameid"),
+        (0, "0", "geonameid"),
+        (1, "", "Missing populated-place name"),
+        (4, "91", "latitude"),
+        (4, "NaN", "latitude"),
+        (4, "", "latitude"),
+        (5, "181", "longitude"),
+        (5, "inf", "longitude"),
+        (5, "", "longitude"),
+        (6, "A", "feature class"),
+        (7, "", "feature code"),
+        (8, "DEU", "country code"),
+        (8, "de", "country code"),
+        (14, "-1", "population"),
+        (14, "invalid", "population"),
+        (18, "2026-02-30", "modification date"),
+        (18, "2026/12/06", "modification date"),
+    ],
+)
+def test_parse_populated_places_validation_failures(
+    tmp_path: Path,
+    field_index: int,
+    invalid_value: str,
+    match_text: str,
+):
+    fields = _valid_populated_place_fields()
+    fields[field_index] = invalid_value
+
+    archive_path = _write_populated_places_zip(
+        tmp_path,
+        ["\t".join(fields)],
+    )
+
+    with pytest.raises(MalformedDatasetError, match=match_text):
+        with parse_populated_places(
+            archive_path,
+            valid_country_codes={"DE"},
+        ) as records:
+            list(records)
+
+
+def test_parse_populated_places_unknown_country(tmp_path: Path):
+    fields = _valid_populated_place_fields()
+
+    archive_path = _write_populated_places_zip(
+        tmp_path,
+        ["\t".join(fields)],
+    )
+
+    with pytest.raises(
+        MalformedDatasetError,
+        match="Unknown parent country code",
+    ):
+        with parse_populated_places(
+            archive_path,
+            valid_country_codes={"US"},
+        ) as records:
+            list(records)
+
+
+def test_parse_populated_places_duplicate_geoname_id(tmp_path: Path):
+    fields = _valid_populated_place_fields()
+    row = "\t".join(fields)
+
+    archive_path = _write_populated_places_zip(
+        tmp_path,
+        [row, row],
+    )
+
+    with pytest.raises(
+        MalformedDatasetError,
+        match="Duplicate geonameid",
+    ):
+        with parse_populated_places(archive_path) as records:
+            list(records)
+
+
+def test_parse_populated_places_preserves_admin1_zero_code(tmp_path: Path):
+    fields = _valid_populated_place_fields()
+    fields[10] = "00"
+
+    archive_path = _write_populated_places_zip(
+        tmp_path,
+        ["\t".join(fields)],
+    )
+
+    with parse_populated_places(archive_path) as records:
+        parsed = list(records)
+
+    assert parsed[0].admin1_code == "00"
+
+
+def test_parse_populated_places_optional_fields(tmp_path: Path):
+    fields = _valid_populated_place_fields()
+    fields[2] = ""
+    fields[10] = ""
+    fields[14] = ""
+
+    archive_path = _write_populated_places_zip(
+        tmp_path,
+        ["\t".join(fields)],
+    )
+
+    with parse_populated_places(archive_path) as records:
+        parsed = list(records)
+
+    assert parsed[0].ascii_name is None
+    assert parsed[0].admin1_code is None
+    assert parsed[0].population is None
+
+
+def test_parse_populated_places_wrong_column_count(tmp_path: Path):
+    fields = _valid_populated_place_fields()
+    fields.pop()
+
+    archive_path = _write_populated_places_zip(
+        tmp_path,
+        ["\t".join(fields)],
+    )
+
+    with pytest.raises(
+        MalformedDatasetError,
+        match="Column count mismatch",
+    ):
+        with parse_populated_places(archive_path) as records:
+            list(records)

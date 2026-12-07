@@ -6,9 +6,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional, Tuple
+from datetime import date
+from decimal import Decimal, InvalidOperation
 
 from app.services.geonames.exceptions import MalformedDatasetError
-from app.services.geonames.readers import stream_tsv
+from app.services.geonames.readers import stream_tsv, stream_zip_tsv
 
 
 @dataclass(frozen=True)
@@ -339,6 +341,258 @@ def parse_admin1_divisions(
     except BaseException:
         caller_exception = True
         raise
+    finally:
+        if entered:
+            try:
+                cm.__exit__(None, None, None)
+            except BaseException:
+                if not caller_exception:
+                    raise
+
+
+@dataclass(frozen=True)
+class PopulatedPlaceRecord:
+    geoname_id: int
+    name: str
+    ascii_name: str | None
+    latitude: Decimal
+    longitude: Decimal
+    feature_class: str
+    feature_code: str
+    country_code: str
+    admin1_code: str | None
+    population: int | None
+    timezone: str | None
+    modification_date: date
+
+
+@contextmanager
+def parse_populated_places(
+    archive_path: Path | str,
+    valid_country_codes: Iterable[str] | None = None,
+) -> Iterator[Iterator[PopulatedPlaceRecord]]:
+    """Stream and validate populated-place records from cities500.zip.
+
+    Reads cities500.txt from the ZIP archive.
+    The source has 19 tab-separated columns.
+
+    Validates identifiers, names, coordinates, feature classification,
+    country references, population, timezone and modification date.
+
+    Admin1 codes are preserved exactly as supplied. Parent resolution
+    is the responsibility of the persistence importer.
+    """
+    source_label = str(archive_path)
+
+    valid_countries_set = None
+    if valid_country_codes is not None:
+        valid_countries_set = {
+            code.strip()
+            for code in valid_country_codes
+            if code and code.strip()
+        }
+
+    cm = stream_zip_tsv(
+        archive_path,
+        member_name="cities500.txt",
+        expected_members=("cities500.txt",),
+        expected_cols=19,
+        skip_comments=True,
+        skip_blanks=True,
+    )
+
+    entered = False
+    caller_exception = False
+
+    try:
+        rows_iter = cm.__enter__()
+        entered = True
+
+        seen_geoname_ids = set()
+
+        def _generator():
+            for line_num, fields in rows_iter:
+                # 1. GeoNames ID
+                geoname_id_raw = fields[0].strip()
+
+                try:
+                    geoname_id = int(geoname_id_raw)
+                    if geoname_id <= 0:
+                        raise ValueError
+                except ValueError:
+                    raise MalformedDatasetError(
+                        f"Invalid geonameid '{geoname_id_raw}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                if geoname_id in seen_geoname_ids:
+                    raise MalformedDatasetError(
+                        f"Duplicate geonameid '{geoname_id}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                seen_geoname_ids.add(geoname_id)
+
+                # 2. Display name
+                name = fields[1].strip()
+
+                if not name:
+                    raise MalformedDatasetError(
+                        f"Missing populated-place name "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                # 3. ASCII name
+                ascii_name = _parse_optional_str(fields[2])
+
+                # 4. Latitude
+                latitude_raw = fields[4].strip()
+
+                try:
+                    latitude = Decimal(latitude_raw)
+
+                    if (
+                        not latitude.is_finite()
+                        or latitude < Decimal("-90")
+                        or latitude > Decimal("90")
+                    ):
+                        raise ValueError
+
+                except (InvalidOperation, ValueError):
+                    raise MalformedDatasetError(
+                        f"Invalid latitude '{latitude_raw}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                # 5. Longitude
+                longitude_raw = fields[5].strip()
+
+                try:
+                    longitude = Decimal(longitude_raw)
+
+                    if (
+                        not longitude.is_finite()
+                        or longitude < Decimal("-180")
+                        or longitude > Decimal("180")
+                    ):
+                        raise ValueError
+
+                except (InvalidOperation, ValueError):
+                    raise MalformedDatasetError(
+                        f"Invalid longitude '{longitude_raw}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                # 6. Feature class
+                feature_class = fields[6].strip()
+
+                if feature_class != "P":
+                    raise MalformedDatasetError(
+                        f"Invalid populated-place feature class "
+                        f"'{feature_class}' in '{source_label}' "
+                        f"at line {line_num}; expected 'P'"
+                    )
+
+                # 7. Feature code
+                feature_code = fields[7].strip()
+
+                if not re.fullmatch(r"[A-Z][A-Z0-9]{0,9}", feature_code):
+                    raise MalformedDatasetError(
+                        f"Invalid feature code '{feature_code}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                # 8. Country code
+                country_code = fields[8].strip()
+
+                if not re.fullmatch(r"[A-Z]{2}", country_code):
+                    raise MalformedDatasetError(
+                        f"Invalid country code '{country_code}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                if (
+                    valid_countries_set is not None
+                    and country_code not in valid_countries_set
+                ):
+                    raise MalformedDatasetError(
+                        f"Unknown parent country code '{country_code}' "
+                        f"for populated place '{geoname_id}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                # 9. Admin1 code (field index 10)
+                # Preserve "00" as a real source value.
+                admin1_code = _parse_optional_str(fields[10])
+
+                # 10. Population
+                population_raw = fields[14].strip()
+                population = None
+
+                if population_raw:
+                    try:
+                        population = int(population_raw)
+
+                        if population < 0 or population > (2**63 - 1):
+                            raise ValueError
+
+                    except ValueError:
+                        raise MalformedDatasetError(
+                            f"Invalid population '{population_raw}' "
+                            f"in '{source_label}' at line {line_num}"
+                        )
+
+                # 11. Timezone
+                timezone = _parse_optional_str(fields[17])
+
+                if timezone is not None and len(timezone) > 40:
+                    raise MalformedDatasetError(
+                        f"Timezone exceeds 40-character limit "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                # 12. Modification date
+                modification_date_raw = fields[18].strip()
+
+                try:
+                    if not re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}",
+                        modification_date_raw,
+                    ):
+                        raise ValueError
+
+                    modification_date = date.fromisoformat(
+                        modification_date_raw
+                    )
+
+                except ValueError:
+                    raise MalformedDatasetError(
+                        f"Invalid modification date "
+                        f"'{modification_date_raw}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                yield PopulatedPlaceRecord(
+                    geoname_id=geoname_id,
+                    name=name,
+                    ascii_name=ascii_name,
+                    latitude=latitude,
+                    longitude=longitude,
+                    feature_class=feature_class,
+                    feature_code=feature_code,
+                    country_code=country_code,
+                    admin1_code=admin1_code,
+                    population=population,
+                    timezone=timezone,
+                    modification_date=modification_date,
+                )
+
+        yield _generator()
+
+    except BaseException:
+        caller_exception = True
+        raise
+
     finally:
         if entered:
             try:

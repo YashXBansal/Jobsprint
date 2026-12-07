@@ -3,6 +3,7 @@
 from pathlib import Path
 from unittest.mock import patch
 import pytest
+import zipfile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -14,8 +15,8 @@ from app.services.geonames.exceptions import (
 from app.services.geonames.importer import (
     import_admin1_divisions,
     import_countries,
+    import_populated_places,
 )
-
 
 def _write_country_file(tmp_path: Path, lines: list[str]) -> Path:
     file_path = tmp_path / "countryInfo.txt"
@@ -32,6 +33,23 @@ def _write_file(
     file_path.write_bytes("\n".join(lines).encode("utf-8"))
     return file_path
 
+def _write_cities500_zip(
+    tmp_path: Path,
+    lines: list[str],
+) -> Path:
+    archive_path = tmp_path / "cities500.zip"
+
+    with zipfile.ZipFile(
+        archive_path,
+        "w",
+        zipfile.ZIP_DEFLATED,
+    ) as archive:
+        archive.writestr(
+            "cities500.txt",
+            "\n".join(lines) + "\n",
+        )
+
+    return archive_path
 
 def test_import_countries_new_insertion_and_mapping(db_session: Session, tmp_path: Path):
     """Test new country insertion, normalized name calculation, and exact column mapping."""
@@ -670,3 +688,77 @@ def test_import_admin1_combined_country_and_subdivision_rollback(db_session: Ses
             import_admin1_divisions(db_session, admin_file)
     assert db_session.execute(select(GeographicPlace).where(GeographicPlace.identity_key == "country:FR")).scalar_one_or_none() is None
     assert db_session.execute(select(GeographicPlace).where(GeographicPlace.identity_key == "geoname:3014728")).scalar_one_or_none() is None
+
+def test_import_populated_places_links_to_admin1_parent(
+    db_session: Session,
+    tmp_path: Path,
+):
+    """A populated place must link to its existing Admin1 subdivision."""
+
+    country = _seed_admin1_country(
+        db_session,
+        "DE",
+        2921044,
+        "Germany",
+    )
+
+    subdivision = GeographicPlace(
+        identity_key="geoname:2951839",
+        geonames_id=2951839,
+        country_code="DE",
+        subdivision_code=None,
+        parent_place_id=country.id,
+        name="Bayern",
+        normalized_name="bayern",
+        place_type="subdivision",
+        is_curated=False,
+    )
+
+    db_session.add(subdivision)
+    db_session.flush()
+
+    admin1_file = _write_file(
+        tmp_path,
+        "admin1CodesASCII.txt",
+        [
+            "DE.02\tBayern\tBavaria\t2951839",
+        ],
+    )
+
+    city_file = _write_cities500_zip(
+        tmp_path,
+        [
+            (
+                "1234567\tMünchen\tMunich\tMunchen\t"
+                "48.1372\t11.5756\tP\tPPLA\tDE\t"
+                "\t02\t09162\t09162000\t\t1488202\t"
+                "519\t519\tEurope/Berlin\t2026-12-06"
+            ),
+        ],
+    )
+
+    count = import_populated_places(
+        db_session,
+        city_file,
+        admin1_file,
+    )
+
+    assert count == 1
+
+    city = db_session.execute(
+        select(GeographicPlace).where(
+            GeographicPlace.identity_key == "geoname:1234567"
+        )
+    ).scalar_one()
+
+    assert city.name == "München"
+    assert city.normalized_name == "munchen"
+    assert city.geonames_id == 1234567
+    assert city.country_code == "DE"
+    assert city.place_type == "city"
+    assert city.parent_place_id == subdivision.id
+    assert city.subdivision_code is None
+    assert city.population == 1488202
+    assert float(city.latitude) == pytest.approx(48.1372)
+    assert float(city.longitude) == pytest.approx(11.5756)
+    assert city.is_curated is False
