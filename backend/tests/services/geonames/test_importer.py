@@ -11,11 +11,24 @@ from app.services.geonames.exceptions import (
     MalformedDatasetError,
     PersistenceConflictError,
 )
-from app.services.geonames.importer import import_countries
+from app.services.geonames.importer import (
+    import_admin1_divisions,
+    import_countries,
+)
 
 
 def _write_country_file(tmp_path: Path, lines: list[str]) -> Path:
     file_path = tmp_path / "countryInfo.txt"
+    file_path.write_bytes("\n".join(lines).encode("utf-8"))
+    return file_path
+
+
+def _write_file(
+    tmp_path: Path,
+    filename: str,
+    lines: list[str],
+) -> Path:
+    file_path = tmp_path / filename
     file_path.write_bytes("\n".join(lines).encode("utf-8"))
     return file_path
 
@@ -459,3 +472,201 @@ def test_import_countries_transaction_ownership(db_session: Session, tmp_path: P
         select(GeographicPlace).where(GeographicPlace.identity_key == "country:BR")
     ).scalar_one_or_none()
     assert br_after_rollback is None
+
+# ============================================================================
+# Admin1 Subdivision Importer Tests (Appended)
+# ============================================================================
+
+def _seed_admin1_country(db_session, code, geonames_id, name):
+    country = GeographicPlace(
+        identity_key=f"country:{code}", geonames_id=geonames_id,
+        country_code=code, name=name, normalized_name=name.casefold(),
+        place_type="country", is_curated=False,
+    )
+    db_session.add(country)
+    db_session.flush()
+    return country
+
+
+def test_import_admin1_missing_parent_country(db_session: Session, tmp_path: Path):
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["XX.A1\tUnknown\tUnknown\t111111"])
+    with pytest.raises(PersistenceConflictError, match="Missing parent country"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_ambiguous_parent_country(db_session: Session, tmp_path: Path):
+    db_session.add_all([
+        GeographicPlace(identity_key="country:XX1", geonames_id=111, country_code="XX", name="One", normalized_name="one", place_type="country"),
+        GeographicPlace(identity_key="country:XX2", geonames_id=222, country_code="XX", name="Two", normalized_name="two", place_type="country"),
+    ])
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["XX.A1\tTest\tTest\t333333"])
+    with pytest.raises(PersistenceConflictError, match="Ambiguous parent country resolution"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_parent_canonical_identity_mismatch(db_session: Session, tmp_path: Path):
+    db_session.add(GeographicPlace(identity_key="country:WRONG", geonames_id=111, country_code="US", name="US", normalized_name="us", place_type="country"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["US.NY\tNew York\tNew York\t5128581"])
+    with pytest.raises(PersistenceConflictError, match="canonical identity violation"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_parent_non_null_parent_id(db_session: Session, tmp_path: Path):
+    root = _seed_admin1_country(db_session, "RT", 10, "Root")
+    db_session.add(GeographicPlace(identity_key="country:US", geonames_id=11, country_code="US", parent_place_id=root.id, name="US", normalized_name="us", place_type="country"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["US.NY\tNew York\tNew York\t5128581"])
+    with pytest.raises(PersistenceConflictError, match="expected parent_place_id=None"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_parent_non_null_subdivision_code(db_session: Session, tmp_path: Path):
+    db_session.add(GeographicPlace(identity_key="country:CA", geonames_id=6251999, country_code="CA", subdivision_code="CA-ON", name="Canada", normalized_name="canada", place_type="country"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["CA.ON\tOntario\tOntario\t6093943"])
+    with pytest.raises(PersistenceConflictError, match="expected subdivision_code=None"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_existing_wrong_place_type(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "JP", 1861060, "Japan")
+    db_session.add(GeographicPlace(identity_key="geoname:1850147", geonames_id=1850147, country_code="JP", parent_place_id=country.id, name="Tokyo", normalized_name="tokyo", place_type="city"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["JP.13\tTokyo\tTokyo\t1850147"])
+    with pytest.raises(PersistenceConflictError, match="expected place_type='subdivision'"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_existing_wrong_country_code(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "JP", 1861060, "Japan")
+    db_session.add(GeographicPlace(identity_key="geoname:1850147", geonames_id=1850147, country_code="XX", parent_place_id=country.id, name="Tokyo", normalized_name="tokyo", place_type="subdivision"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["JP.13\tTokyo\tTokyo\t1850147"])
+    with pytest.raises(PersistenceConflictError, match="expected country_code='JP'"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_existing_wrong_parent(db_session: Session, tmp_path: Path):
+    _seed_admin1_country(db_session, "JP", 1861060, "Japan")
+    other = _seed_admin1_country(db_session, "KR", 1835841, "South Korea")
+    db_session.add(GeographicPlace(identity_key="geoname:1850147", geonames_id=1850147, country_code="JP", parent_place_id=other.id, name="Tokyo", normalized_name="tokyo", place_type="subdivision"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["JP.13\tTokyo\tTokyo\t1850147"])
+    with pytest.raises(PersistenceConflictError, match="expected parent_place_id="):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_existing_non_null_subdivision_code(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "JP", 1861060, "Japan")
+    db_session.add(GeographicPlace(identity_key="geoname:1850147", geonames_id=1850147, country_code="JP", parent_place_id=country.id, subdivision_code="JP-13", name="Tokyo", normalized_name="tokyo", place_type="subdivision"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["JP.13\tTokyo\tTokyo\t1850147"])
+    with pytest.raises(PersistenceConflictError, match="expected subdivision_code=None"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_claim_null_geonames_id(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "GB", 2635167, "United Kingdom")
+    existing = GeographicPlace(identity_key="geoname:2643743", geonames_id=None, country_code="GB", parent_place_id=country.id, name="London Legacy", normalized_name="london legacy", place_type="subdivision")
+    db_session.add(existing)
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["GB.ENG\tLondon\tLondon\t2643743"])
+    assert import_admin1_divisions(db_session, path) == 1
+    db_session.refresh(existing)
+    assert existing.geonames_id == 2643743
+
+
+def test_import_admin1_identity_match_different_non_null_geonames_id(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "FR", 3017382, "France")
+    db_session.add(GeographicPlace(identity_key="geoname:3014728", geonames_id=9999999, country_code="FR", parent_place_id=country.id, name="Old", normalized_name="old", place_type="subdivision"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["FR.IDF\tIle-de-France\tIle-de-France\t3014728"])
+    with pytest.raises(PersistenceConflictError, match="differs from incoming geoname_id"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_geonames_id_match_different_identity(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "CA", 6251999, "Canada")
+    db_session.add(GeographicPlace(identity_key="geoname:999999", geonames_id=6093943, country_code="CA", parent_place_id=country.id, name="Ontario", normalized_name="ontario", place_type="subdivision"))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["CA.ON\tOntario\tOntario\t6093943"])
+    with pytest.raises(PersistenceConflictError, match="differs from incoming"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_split_brain_conflict(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "CA", 6251999, "Canada")
+    db_session.add_all([
+        GeographicPlace(identity_key="geoname:6093943", geonames_id=1111111, country_code="CA", parent_place_id=country.id, name="Identity row", normalized_name="identity row", place_type="subdivision"),
+        GeographicPlace(identity_key="geoname:999999", geonames_id=6093943, country_code="CA", parent_place_id=country.id, name="GeoNames row", normalized_name="geonames row", place_type="subdivision"),
+    ])
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["CA.ON\tOntario\tOntario\t6093943"])
+    with pytest.raises(PersistenceConflictError, match="Split-brain conflict"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_idempotency_and_update(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "DE", 2921044, "Germany")
+    first_path = _write_file(tmp_path, "admin1CodesASCII.txt", ["DE.BY\tBayern\tBavaria\t2951839"])
+    assert import_admin1_divisions(db_session, first_path) == 1
+    first = db_session.execute(select(GeographicPlace).where(GeographicPlace.identity_key == "geoname:2951839")).scalar_one()
+    original_id = first.id
+    assert first.parent_place_id == country.id
+    assert import_admin1_divisions(db_session, first_path) == 1
+    repeated = db_session.execute(select(GeographicPlace).where(GeographicPlace.identity_key == "geoname:2951839")).scalar_one()
+    assert repeated.id == original_id
+    updated_path = _write_file(tmp_path, "admin1CodesASCII.txt", ["DE.BY\tFreistaat Bayern\tFree State of Bavaria\t2951839"])
+    assert import_admin1_divisions(db_session, updated_path) == 1
+    db_session.refresh(repeated)
+    assert repeated.name == "Freistaat Bayern"
+    assert repeated.normalized_name == "freistaat bayern"
+
+
+def test_import_admin1_curated_structural_violation(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "AU", 2077456, "Australia")
+    db_session.add(GeographicPlace(identity_key="geoname:2158177", geonames_id=2158177, country_code="AU", parent_place_id=country.id, name="Curated SA", normalized_name="curated sa", place_type="city", is_curated=True))
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["AU.SA\tSouth Australia\tSouth Australia\t2158177"])
+    with pytest.raises(PersistenceConflictError, match="expected place_type='subdivision'"):
+        import_admin1_divisions(db_session, path)
+
+
+def test_import_admin1_curated_protection(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "AU", 2077456, "Australia")
+    curated = GeographicPlace(identity_key="geoname:2158177", geonames_id=2158177, country_code="AU", parent_place_id=country.id, name="Curated SA", normalized_name="curated sa", place_type="subdivision", is_curated=True)
+    db_session.add(curated)
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["AU.SA\tSouth Australia\tSouth Australia\t2158177"])
+    assert import_admin1_divisions(db_session, path) == 1
+    db_session.refresh(curated)
+    assert curated.name == "Curated SA"
+    assert curated.is_curated is True
+
+
+def test_import_admin1_preserves_population_and_coordinates(db_session: Session, tmp_path: Path):
+    country = _seed_admin1_country(db_session, "NZ", 2186224, "New Zealand")
+    existing = GeographicPlace(identity_key="geoname:2193733", geonames_id=2193733, country_code="NZ", parent_place_id=country.id, name="Auckland Old", normalized_name="auckland old", population=1600000, latitude=-36.8485, longitude=174.7633, place_type="subdivision")
+    db_session.add(existing)
+    db_session.flush()
+    path = _write_file(tmp_path, "admin1CodesASCII.txt", ["NZ.E7\tAuckland\tAuckland\t2193733"])
+    assert import_admin1_divisions(db_session, path) == 1
+    db_session.refresh(existing)
+    assert existing.name == "Auckland"
+    assert existing.normalized_name == "auckland"
+    assert existing.population == 1600000
+    assert float(existing.latitude) == pytest.approx(-36.8485)
+    assert float(existing.longitude) == pytest.approx(174.7633)
+
+
+def test_import_admin1_combined_country_and_subdivision_rollback(db_session: Session, tmp_path: Path):
+    country_file = _write_file(tmp_path, "countryInfo.txt", ["FR\tFRA\t250\tFR\tFrance\tParis\t547030\t67390000\tEU\t.fr\tEUR\tEuro\t33\t#####\t\\d{5}\tfr\t3017382\tES,DE\t"])
+    admin_file = _write_file(tmp_path, "admin1CodesASCII.txt", ["FR.IDF\tIle-de-France\tIle-de-France\t3014728", "XX.BAD\tBad\tBad\t9999999"])
+    with pytest.raises(PersistenceConflictError):
+        with db_session.begin_nested():
+            import_countries(db_session, country_file)
+            import_admin1_divisions(db_session, admin_file)
+    assert db_session.execute(select(GeographicPlace).where(GeographicPlace.identity_key == "country:FR")).scalar_one_or_none() is None
+    assert db_session.execute(select(GeographicPlace).where(GeographicPlace.identity_key == "geoname:3014728")).scalar_one_or_none() is None
