@@ -8,34 +8,32 @@ The repository is being developed in dependency-ordered phases. This README dist
 
 **Documentation snapshot:** 7 December 2026
 **Current Alembic revision:** `0007` (head)
-**Latest recorded full backend test run:** 314 tests collected; all passed.
-**Latest geographic reference dataset import:** 4,117 records committed to PostgreSQL.
+**Latest recorded full backend test run:** 372 tests passed; 3 warnings.
+**Latest geographic reference dataset import:** 230,814 records committed to PostgreSQL and independently verified.
 
 ### Completed and verified
 
 - **Phase 1 — Platform foundation:** Docker Compose development stack, PostgreSQL schema, authentication, candidate profile, resume ingestion and versioning, structured extraction, and dark-mode dashboard foundation.
-- **Phase 2.1 — Job discovery data foundation:** job discovery ORM entities and initial migrations, including database constraints.
-- **Phase 2.2 — ATS connector adapters:** the shared connector contract and Greenhouse, Lever, and Ashby backend adapter modules are implemented. The current live OpenAPI schema does not expose job-discovery REST routes; manual URL extraction is not verified as implemented.
+- **Phase 2.1 — Discovery schema:** database foundation implemented.
+- **Phase 2.2 — ATS connector adapters:** shared connector contract and Greenhouse, Lever, and Ashby backend adapter modules implemented. The current live OpenAPI schema does not expose job-discovery REST routes.
 - **Phase 2.3 — Job normalization and entry-level classification:** provider-independent normalization and deterministic, explainable fresher/entry-level classification with unit tests.
 - **Phase 2.4A — Discovery/geographic database foundation:** additive schema enhancements through migration `0005`.
 - **Geographic identity and metadata schema:** migrations `0006` and `0007` applied.
-- **GeoNames reference-data infrastructure:** strict manifest validation, SHA-256 integrity verification, streaming TSV/ZIP readers, country and Admin1 parsers, and Unicode-aware geographic-name normalization.
-- **Country and Admin1 import:** 252 country reference records and 3,865 first-level administrative subdivisions imported in one transaction and independently verified.
+- **GeoNames reference-data infrastructure:** strict manifest validation, SHA-256 integrity verification, streaming TSV/ZIP readers, country, Admin1, and populated-place parsers, and Unicode-aware geographic-name normalization.
+- **Country and Admin1 import:** 252 country records and 3,865 first-level administrative subdivisions imported and independently verified.
+- **Populated-place import:** 226,697 eligible cities/localities imported from the pinned GeoNames `cities500.zip` snapshot and independently verified. Parent relationships, population totals, GeoNames IDs, and coordinates were validated.
 
 ### In progress / not yet completed
 
-- Import of populated places/cities (`cities1000.zip`, `cities500.zip`, or another selected scope).
 - Import of Admin2/district reference data.
 - Import of GeoNames alternate names into `geographic_place_aliases`.
 - Verified ISO 3166-2 crosswalk and population of `subdivision_code` for subdivisions.
 - Runtime location-string parsing, global place resolution, ambiguity handling, and integration into job-posting normalization.
 - Full remote-eligibility classification and persistence integration into live ATS ingestion.
-- Job-discovery API integration and runtime orchestration: expose the connector/normalization pipeline through verified routes and persistence workflows.
-- Manual URL ingestion: implement and test an extractor; no implementation was found in the backend code search performed for this documentation review.
-- End-to-end verification of the frontend job-discovery/dossier workflow against active backend routes.
-- Any Phase 3+ matching, resume-tailoring, application automation, tracker, notification, and analytics functionality not separately implemented and verified.
+- Job-discovery API integration and runtime orchestration.
+- Phase 3+ matching, resume-tailoring, application automation, tracker, notification, and analytics functionality not separately implemented and verified.
 
-> The presence of tables or a design specification does not mean the corresponding runtime workflow is complete. In particular, the geographic schema exists, but cities, districts, aliases, and live ATS location resolution are not complete in this snapshot.
+> The presence of tables or a design specification does not mean the corresponding runtime workflow is complete. The geographic reference database currently contains countries, first-level subdivisions, and populated places. Districts, aliases, live ATS location resolution, and runtime discovery integration remain incomplete.
 
 ## Implemented Capabilities
 
@@ -81,7 +79,7 @@ External connector tests are designed to mock HTTP; normal automated tests shoul
 
 `EntryLevelClassifier` is a deterministic and explainable classifier. It distinguishes likely entry-level roles, non-entry-level roles, unknown evidence, and cases requiring review. It evaluates title and description signals, experience ranges, HTML descriptions, and conflicting signals. It avoids treating company history or team tenure as applicant experience requirements.
 
-The normalizer and classifier are designed as pure transformation layers: no database writes, no external network requests, and no dependency on a candidate's profile during classification. A Phase 2.3 verification record reports 119 passing tests and no Alembic schema drift at that checkpoint; the latest overall backend suite is larger and passed 314 tests.
+The normalizer and classifier are designed as pure transformation layers: no database writes, no external network requests, and no dependency on a candidate's profile during classification. A Phase 2.3 verification record reports 119 passing tests and no Alembic schema drift at that checkpoint; the latest overall backend suite is larger and passed 372 tests with 3 warnings.
 
 ### Phase 2.4 — Discovery and geographic foundations
 
@@ -106,25 +104,41 @@ The current geographic-reference implementation was delivered in the following r
 - **2.4B.2.1 — Population and alias schema:** migration `0007` and matching ORM updates. The earlier identity/provenance foundation is migration `0006`.
 - **2.4B.2.2 — Dataset manifest and streaming infrastructure:** strict manifest schema, SHA-256/size verification, safe paths, streaming TSV/ZIP readers, parser validation, and associated tests.
 - **2.4B.2.3 — Country and subdivision importer:** persistence for `countryInfo.txt` and `admin1CodesASCII.txt`, including parent-country linking, canonical identity reconciliation, curated-row protection, and caller-owned atomic transactions.
+- **2.4B.2.4 — Populated-place importer:** validated `cities500.zip` parsing, feature-code filtering, parent-country/Admin1 resolution, snapshot-specific fallback policy, curated-row protection, identity reconciliation, batched persistence, and caller-owned atomic transactions.
 
 The GeoNames package is located at `backend/app/services/geonames/` and includes:
 
-- `exceptions.py` — dataset/manifest/parser/persistence error types.
-- `manifest.py` — strict JSON schema validation, safe filename checks, HTTPS source URL checks, chunked SHA-256 calculation, size verification, symlink/path-containment safeguards, and required-file preflight checks.
-- `readers.py` — strict UTF-8 streaming TSV and ZIP-member readers, archive/member/CRC validation, and resource cleanup without extracting ZIP members to disk.
-- `parsers.py` — validated country and Admin1 record parsers, duplicate checks, and line-number-aware errors.
+- `exceptions.py` — dataset, manifest, parser, and persistence error types.
+- `manifest.py` — strict JSON schema validation, safe filename checks, HTTPS source URL checks, SHA-256 calculation, size verification, and source-file preflight checks.
+- `readers.py` — strict UTF-8 streaming TSV and ZIP-member readers, archive/member/CRC validation, and resource cleanup.
+- `parsers.py` — validated country, Admin1, and populated-place record parsers.
 - `normalization.py` — Unicode-aware canonical geographic-name normalization.
-- `importer.py` — transactional-session-owned country and Admin1 persistence importers. Importers flush but do not commit or roll back; the caller owns the enclosing transaction.
+- `populated_place_policy.py` — explicit feature-code inclusion and deferral policy.
+- `admin1_fallbacks.py` — documented, snapshot-specific country fallback exceptions.
+- `importer.py` — country, Admin1, and populated-place persistence importers. Importers flush but do not commit or roll back; the caller owns the enclosing transaction.
 
 **Current imported snapshot:**
 
-| Dataset | Imported records | Database result |
-|---|---:|---|
-| `countryInfo.txt` | 252 | 252 country rows |
-| `admin1CodesASCII.txt` | 3,865 | 3,865 subdivision rows |
-| **Total** | **4,117** | **4,117 geographic-place rows** |
+| Dataset                | Imported records | Database result                   |
+| ---------------------- | ---------------: | --------------------------------- |
+| `countryInfo.txt`      |              252 | 252 country rows                  |
+| `admin1CodesASCII.txt` |            3,865 | 3,865 subdivision rows            |
+| `cities500.zip`        |          226,697 | 226,697 city/locality rows        |
+| **Total**              |      **230,814** | **230,814 geographic-place rows** |
 
-The Admin1 records link to their parent country rows. Post-import verification found zero orphaned subdivisions, zero parent-country mismatches, zero invalid identities, and zero missing GeoNames IDs. The dataset contains Admin1 entries for 228 country codes; India has 36 entries in this snapshot.
+The populated-place source contains 237,728 records. Of these, 226,697 are eligible for the current city/locality model and 11,031 are deferred. The import includes supported populated-place feature codes and defers historical, abandoned, destroyed, and populated-place-section records that require separate modelling decisions.
+
+City parent resolution produced:
+
+| Parent type        | City records |
+| ------------------ | -----------: |
+| Country            |          356 |
+| Admin1 subdivision |      226,341 |
+| **Total**          |  **226,697** |
+
+The production import and an independent read-only post-import verification both passed. The database contains zero invalid city-parent relationships, zero missing city GeoNames IDs, zero missing coordinates, zero duplicate GeoNames IDs, and zero city records with a populated `subdivision_code`.
+
+The imported city population total is `4,387,922,025`.
 
 No verified ISO 3166-2 crosswalk has been applied. Therefore imported Admin1 records use `identity_key = geoname:<geonames_id>` and `subdivision_code = NULL`; raw GeoNames Admin1 codes are not treated as ISO 3166-2 codes.
 
@@ -135,23 +149,24 @@ The recent commits recorded during this work are:
 - `bd5e9cf` — `feat(geonames): persist country reference data`
 - `f6592db` — `feat(geonames): import admin1 subdivisions`
 - `f6337a3` — `data(geonames): add verified country and admin1 snapshot`
+- `1553412` — `feat(geonames): add populated place importer`
 
-The `f6337a3` commit was confirmed locally after the manifest was staged and committed; this record does not imply that this latest commit was pushed to the remote.
+The `1553412` commit was confirmed locally after the manifest was staged and committed; this record does not imply that this latest commit was pushed to the remote.
 
 ## Technology Stack
 
-| Layer | Technology |
-|---|---|
-| Frontend | Next.js App Router, React, TypeScript, Tailwind CSS |
-| Backend API | FastAPI, Pydantic v2 |
-| ORM / Migrations | SQLAlchemy 2.0, Alembic |
-| Primary database | PostgreSQL 16 |
-| Test database | SQLite via the test fixture |
-| Cache / broker infrastructure | Redis 7 |
-| HTTP connectors | `httpx` |
-| Resume extraction | PyMuPDF, `python-docx` |
-| Async task dependency | Celery is installed; a dedicated worker service is not shown in the current Compose configuration |
-| Container orchestration | Docker Compose |
+| Layer                         | Technology                                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------------- |
+| Frontend                      | Next.js App Router, React, TypeScript, Tailwind CSS                                               |
+| Backend API                   | FastAPI, Pydantic v2                                                                              |
+| ORM / Migrations              | SQLAlchemy 2.0, Alembic                                                                           |
+| Primary database              | PostgreSQL 16                                                                                     |
+| Test database                 | SQLite via the test fixture                                                                       |
+| Cache / broker infrastructure | Redis 7                                                                                           |
+| HTTP connectors               | `httpx`                                                                                           |
+| Resume extraction             | PyMuPDF, `python-docx`                                                                            |
+| Async task dependency         | Celery is installed; a dedicated worker service is not shown in the current Compose configuration |
+| Container orchestration       | Docker Compose                                                                                    |
 
 ## Repository Layout (key paths)
 
@@ -182,11 +197,13 @@ JobSprint/
 1. Create the environment file:
 
    **PowerShell**
+
    ```powershell
    Copy-Item .env.example .env
    ```
 
    **macOS/Linux**
+
    ```bash
    cp .env.example .env
    ```
@@ -213,7 +230,6 @@ JobSprint/
    ```
 
 5. Access the services:
-
    - Frontend: `http://localhost:3000`
    - Backend health: `http://localhost:8000/health` (if enabled in the current app)
    - FastAPI OpenAPI: `http://localhost:8000/api/v1/docs`
@@ -229,22 +245,23 @@ The root `.gitignore` ignores all files in `/backend/data/geonames/` except `man
 The committed snapshot metadata is:
 
 - Snapshot ID: `geonames-reference-2026-12-07`
-- Retrieved at: `2026-12-07T08:55:40Z`
+- Retrieved at: `2026-12-07T14:15:25Z`
 - Manifest: `backend/data/geonames/manifest.json`
-- Source files: `countryInfo.txt`, `admin1CodesASCII.txt`
+- Source files: `countryInfo.txt`, `admin1CodesASCII.txt`, `cities500.zip`
 
-| File | Bytes | SHA-256 |
-|---|---:|---|
-| `countryInfo.txt` | 32,112 | `79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04` |
-| `admin1CodesASCII.txt` | 151,571 | `2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3` |
+| File                   |      Bytes | SHA-256                                                            |
+| ---------------------- | ---------: | ------------------------------------------------------------------ |
+| `countryInfo.txt`      |     32,112 | `79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04` |
+| `admin1CodesASCII.txt` |    151,571 | `2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3` |
+| `cities500.zip`        | 13,952,501 | `16f8d6af2fc976d7a3f0de3deeb0864d2d26c0a3cfe7ab4349d1230c32981965` |
 
-Verify the manifest and both files inside the backend container:
+Verify the manifest and all the three source files inside the backend container:
 
 ```bash
-   docker compose exec backend python -c "from app.services.geonames.manifest import load_manifest, verify_manifest_files; m=load_manifest(); v=verify_manifest_files(m, required_filenames=['countryInfo.txt','admin1CodesASCII.txt']); print(m.snapshot_id, list(v))"
+   docker compose exec backend python -c "from app.services.geonames.manifest import load_manifest, verify_manifest_files; m=load_manifest(); v=verify_manifest_files(m, required_filenames=['countryInfo.txt','admin1CodesASCII.txt', 'cities500.zip']); print(m.snapshot_id, list(v))"
 ```
 
-The importers do not own the transaction. A caller must run country import first and Admin1 import second inside one SQLAlchemy transaction so that parent-country rows exist before subdivisions are inserted.
+The importers do not own the transaction. The caller must import countries first, Admin1 subdivisions second, and populated places third, ensuring parent records exist before dependent records are inserted. Importers flush but do not commit or roll back; the caller owns the enclosing transaction.
 
 ### GeoNames attribution
 
