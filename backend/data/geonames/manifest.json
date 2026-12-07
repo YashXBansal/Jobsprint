@@ -1,0 +1,17 @@
+{
+    "schema_version":  "1.0",
+    "snapshot_id":  "geonames-reference-2026-12-07",
+    "retrieved_at":  "2026-12-07T08:55:40Z",
+    "files":  {
+                  "countryInfo.txt":  {
+                                          "source_url":  "https://download.geonames.org/export/dump/countryInfo.txt",
+                                          "sha256":  "79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04",
+                                          "size_bytes":  32112
+                                      },
+                  "admin1CodesASCII.txt":  {
+                                               "source_url":  "https://download.geonames.org/export/dump/admin1CodesASCII.txt",
+                                               "sha256":  "2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3",
+                                               "size_bytes":  151571
+                                           }
+              }
+}

@@ -25,3 +25,7 @@ Thumbs.db
 *.db
 
 /backend/test_jobsprint.db
+
+# GeoNames datasets: track manifest metadata, ignore downloaded source files
+/backend/data/geonames/*
+!/backend/data/geonames/manifest.json
