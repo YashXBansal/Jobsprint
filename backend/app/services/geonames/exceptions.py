@@ -35,3 +35,8 @@ class MalformedDatasetError(GeographicDatasetError):
     """Raised when parsing fails due to invalid UTF-8, CSV errors, malformed TSV rows, or incorrect column counts."""
 
     pass
+
+class PersistenceConflictError(GeographicDatasetError):
+    """Raised when an incoming geographic record conflicts with existing database identities."""
+
+    pass
