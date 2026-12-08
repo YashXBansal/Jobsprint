@@ -364,6 +364,7 @@ class PopulatedPlaceRecord:
     population: int | None
     timezone: str | None
     modification_date: date
+    admin2_code: str | None = None
 
 
 @contextmanager
@@ -379,7 +380,7 @@ def parse_populated_places(
     Validates identifiers, names, coordinates, feature classification,
     country references, population, timezone and modification date.
 
-    Admin1 codes are preserved exactly as supplied. Parent resolution
+    Admin1 and Admin2 codes are preserved exactly as supplied. Parent resolution
     is the responsibility of the persistence importer.
     """
     source_label = str(archive_path)
@@ -525,7 +526,11 @@ def parse_populated_places(
                 # Preserve "00" as a real source value.
                 admin1_code = _parse_optional_str(fields[10])
 
-                # 10. Population
+                # 10. Admin2 code (field index 11)
+                # Preserve leading zeros and alphanumeric source codes.
+                admin2_code = _parse_optional_str(fields[11])
+
+                # 11. Population
                 population_raw = fields[14].strip()
                 population = None
 
@@ -585,6 +590,7 @@ def parse_populated_places(
                     population=population,
                     timezone=timezone,
                     modification_date=modification_date,
+                    admin2_code=admin2_code,
                 )
 
         yield _generator()

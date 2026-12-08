@@ -576,6 +576,7 @@ def test_parse_populated_places_optional_fields(tmp_path: Path):
     fields = _valid_populated_place_fields()
     fields[2] = ""
     fields[10] = ""
+    fields[11] = ""
     fields[14] = ""
 
     archive_path = _write_populated_places_zip(
@@ -588,6 +589,7 @@ def test_parse_populated_places_optional_fields(tmp_path: Path):
 
     assert parsed[0].ascii_name is None
     assert parsed[0].admin1_code is None
+    assert parsed[0].admin2_code is None
     assert parsed[0].population is None
 
 
@@ -606,3 +608,25 @@ def test_parse_populated_places_wrong_column_count(tmp_path: Path):
     ):
         with parse_populated_places(archive_path) as records:
             list(records)
+
+
+@pytest.mark.parametrize(
+    "admin2_value",
+    ["001", "A01", "00"],
+)
+def test_parse_populated_places_preserves_admin2_code(
+    tmp_path: Path,
+    admin2_value: str,
+):
+    fields = _valid_populated_place_fields()
+    fields[11] = admin2_value
+
+    archive_path = _write_populated_places_zip(
+        tmp_path,
+        ["\t".join(fields)],
+    )
+
+    with parse_populated_places(archive_path) as records:
+        parsed = list(records)
+
+    assert parsed[0].admin2_code == admin2_value
