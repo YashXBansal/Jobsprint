@@ -29,3 +29,9 @@ Thumbs.db
 # GeoNames datasets: track manifest metadata, ignore downloaded source files
 /backend/data/geonames/*
 !/backend/data/geonames/manifest.json
+
+# GeoNames Admin2 audit: track metadata, never raw source files
+!/backend/data/geonames/admin2-audit/
+/backend/data/geonames/admin2-audit/*
+!/backend/data/geonames/admin2-audit/manifest.json
+!/backend/data/geonames/admin2-audit/provenance.json

@@ -1,0 +1,41 @@
+{
+  "audit_id": "geonames-admin2-audit-2026-12-08",
+  "base_snapshot_id": "geonames-reference-2026-12-07",
+  "snapshot_alignment": "cross_snapshot",
+  "files": {
+    "admin2Codes.txt": {
+      "retrieved_at": "2026-12-08T06:43:55Z",
+      "source_snapshot": "2026-12-08 audit download"
+    },
+    "admin1CodesASCII.txt": {
+      "retrieved_at": "2026-12-08T06:43:55Z",
+      "matches_production_sha256": true,
+      "source_snapshot": "byte-identical to pinned 2026-12-07 source"
+    },
+    "cities500-base-2026-12-07.zip": {
+      "retrieved_at": "2026-12-07T14:15:25Z",
+      "source_snapshot": "geonames-reference-2026-12-07",
+      "matches_production_sha256": true
+    },
+    "cities500-current-2026-12-08.zip": {
+      "retrieved_at": "2026-12-08T06:44:07Z",
+      "source_snapshot": "2026-12-08 audit download",
+      "matches_production_sha256": false
+    }
+  },
+  "city_source_comparison": {
+    "base_rows": 237728,
+    "current_rows": 237731,
+    "common_ids": 237728,
+    "unchanged_rows": 237711,
+    "changed_rows": 17,
+    "new_ids": 3,
+    "removed_ids": 0,
+    "admin2_field_changes": 4
+  },
+  "policy": {
+    "use_base_cities_for_production_database_reconciliation": true,
+    "use_current_cities_for_source_drift_analysis": true,
+    "automatic_reparenting_authorized": false
+  }
+}

@@ -45,6 +45,15 @@ class Admin1Record:
     ascii_name: str
     geoname_id: int
 
+@dataclass(frozen=True)
+class Admin2Record:
+    code: str
+    country_code: str
+    admin1_code: str
+    admin2_code: str
+    name: str
+    ascii_name: str
+    geoname_id: int
 
 def _parse_comma_list(val: str) -> tuple[str, ...]:
     if not val or not val.strip():
@@ -349,6 +358,134 @@ def parse_admin1_divisions(
                 if not caller_exception:
                     raise
 
+@contextmanager
+def parse_admin2_divisions(
+    file_path: Path | str,
+) -> Iterator[Iterator[Admin2Record]]:
+    """Context-managed streaming parser for admin2Codes.txt.
+
+    Validates the three-part compound code, names, and GeoNames ID.
+    Preserves Admin1 and Admin2 code components exactly as strings.
+    Parent resolution is intentionally deferred to the audit layer.
+    """
+    source_label = str(file_path)
+    cm = stream_tsv(file_path, expected_cols=4, skip_comments=True, skip_blanks=True)
+    entered = False
+    caller_exception = False
+
+    try:
+        rows_iter = cm.__enter__()
+        entered = True
+
+        seen_codes = set()
+        seen_geoname_ids = set()
+
+        def _generator():
+            for line_num, fields in rows_iter:
+                # 1. Compound code: CC.ADMIN1.ADMIN2
+                code = fields[0].strip()
+                parts = code.split(".")
+
+                if len(parts) != 3 or any(not part for part in parts):
+                    raise MalformedDatasetError(
+                        f"Invalid compound admin2 code '{code}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                country_code, admin1_code, admin2_code = parts
+
+                if not re.fullmatch(r"[A-Z]{2}", country_code):
+                    raise MalformedDatasetError(
+                        f"Invalid country component '{country_code}' "
+                        f"in compound code '{code}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                if any(c.isspace() for c in admin1_code):
+                    raise MalformedDatasetError(
+                        f"Invalid admin1 component '{admin1_code}' "
+                        f"in compound code '{code}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                if any(c.isspace() for c in admin2_code):
+                    raise MalformedDatasetError(
+                        f"Invalid admin2 component '{admin2_code}' "
+                        f"in compound code '{code}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                if code in seen_codes:
+                    raise MalformedDatasetError(
+                        f"Duplicate admin2 compound code '{code}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                seen_codes.add(code)
+
+                # 2. Name
+                name = fields[1].strip()
+                if not name:
+                    raise MalformedDatasetError(
+                        f"Missing admin2 name in '{source_label}' at line {line_num}"
+                    )
+
+                # 3. ASCII name
+                ascii_name = fields[2].strip()
+                if not ascii_name:
+                    raise MalformedDatasetError(
+                        f"Missing admin2 ascii_name in '{source_label}' "
+                        f"at line {line_num}"
+                    )
+
+                # 4. GeoNames ID: positive ASCII decimal integer
+                geoname_id_raw = fields[3].strip()
+
+                if not re.fullmatch(r"[0-9]+", geoname_id_raw):
+                    raise MalformedDatasetError(
+                        f"Invalid geonameid '{geoname_id_raw}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                geoname_id = int(geoname_id_raw)
+
+                if geoname_id <= 0:
+                    raise MalformedDatasetError(
+                        f"Invalid geonameid '{geoname_id_raw}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                if geoname_id in seen_geoname_ids:
+                    raise MalformedDatasetError(
+                        f"Duplicate geonameid '{geoname_id}' "
+                        f"in '{source_label}' at line {line_num}"
+                    )
+
+                seen_geoname_ids.add(geoname_id)
+
+                yield Admin2Record(
+                    code=code,
+                    country_code=country_code,
+                    admin1_code=admin1_code,
+                    admin2_code=admin2_code,
+                    name=name,
+                    ascii_name=ascii_name,
+                    geoname_id=geoname_id,
+                )
+
+        yield _generator()
+
+    except BaseException:
+        caller_exception = True
+        raise
+
+    finally:
+        if entered:
+            try:
+                cm.__exit__(None, None, None)
+            except BaseException:
+                if not caller_exception:
+                    raise
 
 @dataclass(frozen=True)
 class PopulatedPlaceRecord:

@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "snapshot_id": "geonames-admin2-audit-2026-12-08",
+  "retrieved_at": "2026-12-08T06:44:07Z",
+  "files": {
+    "admin1CodesASCII.txt": {
+      "source_url": "https://download.geonames.org/export/dump/admin1CodesASCII.txt",
+      "sha256": "2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3",
+      "size_bytes": 151571
+    },
+    "admin2Codes.txt": {
+      "source_url": "https://download.geonames.org/export/dump/admin2Codes.txt",
+      "sha256": "2ba983fe7b9896e3afbc0a7178d3e9a323bb59b6bcde8d85487ce26026a9dc6d",
+      "size_bytes": 2371543
+    },
+    "cities500-base-2026-12-07.zip": {
+      "source_url": "https://download.geonames.org/export/dump/cities500.zip",
+      "sha256": "16f8d6af2fc976d7a3f0de3deeb0864d2d26c0a3cfe7ab4349d1230c32981965",
+      "size_bytes": 13952501,
+      "expected_members": ["cities500.txt"]
+    },
+    "cities500-current-2026-12-08.zip": {
+      "source_url": "https://download.geonames.org/export/dump/cities500.zip",
+      "sha256": "e9e3f0998f786aa2e46aff052adeabab287ce3586d7b0d4acf18428bd707b69f",
+      "size_bytes": 13952750,
+      "expected_members": ["cities500.txt"]
+    }
+  }
+}

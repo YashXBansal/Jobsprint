@@ -1,4 +1,4 @@
-"""Comprehensive automated pytest regression suite for GeoNames Country and Admin1 Parsers."""
+"""Comprehensive automated pytest regression suite for GeoNames parsers."""
 
 from pathlib import Path
 from unittest.mock import patch
@@ -8,8 +8,10 @@ import zipfile
 from app.services.geonames.parsers import (
     parse_countries,
     parse_admin1_divisions,
+    parse_admin2_divisions,
     CountryRecord,
     Admin1Record,
+    Admin2Record,
     parse_populated_places,
 )
 from app.services.geonames.exceptions import MalformedDatasetError, GeographicDatasetError
@@ -630,3 +632,148 @@ def test_parse_populated_places_preserves_admin2_code(
         parsed = list(records)
 
     assert parsed[0].admin2_code == admin2_value
+
+def test_parse_admin2_divisions_valid_preserves_code_components(
+    tmp_path: Path,
+):
+    """Preserve leading zeros, alphanumeric components, and source names."""
+    content = (
+        "US.NY.001\tCounty One\tCounty One\t123456\n"
+        "IN.07.A01\tDistrict One\tDistrict One\t234567\n"
+        "GB.00.00\tGeneral District\tGeneral District\t345678\n"
+        "DE.06.001\tM\u00fcnchen\tMunchen\t456789\n"
+    ).encode("utf-8")
+
+    file_path = tmp_path / "admin2Codes.txt"
+    file_path.write_bytes(content)
+
+    with parse_admin2_divisions(file_path) as records:
+        rec_list = list(records)
+
+    assert len(rec_list) == 4
+
+    assert rec_list[0] == Admin2Record(
+        code="US.NY.001",
+        country_code="US",
+        admin1_code="NY",
+        admin2_code="001",
+        name="County One",
+        ascii_name="County One",
+        geoname_id=123456,
+    )
+
+    assert rec_list[1].admin1_code == "07"
+    assert rec_list[1].admin2_code == "A01"
+    assert rec_list[2].admin1_code == "00"
+    assert rec_list[2].admin2_code == "00"
+    assert rec_list[3].name == "M\u00fcnchen"
+    assert rec_list[3].ascii_name == "Munchen"
+
+
+@pytest.mark.parametrize(
+    "invalid_code,match_str",
+    [
+        ("USNY001", "compound admin2 code"),
+        ("US.NY", "compound admin2 code"),
+        ("US.NY.001.EXTRA", "compound admin2 code"),
+        ("us.NY.001", "country component"),
+        ("U1.NY.001", "country component"),
+        ("US..001", "compound admin2 code"),
+        ("US.NY.", "compound admin2 code"),
+        ("US.NY .001", "admin1 component"),
+        ("US.NY. 01", "admin2 component"),
+    ],
+)
+def test_parse_admin2_strict_compound_code_validation(
+    tmp_path: Path,
+    invalid_code: str,
+    match_str: str,
+):
+    content = (
+        f"{invalid_code}\tDistrict\tDistrict\t123456\n"
+    ).encode("utf-8")
+
+    file_path = tmp_path / "admin2Codes.txt"
+    file_path.write_bytes(content)
+
+    with pytest.raises(MalformedDatasetError, match=match_str):
+        with parse_admin2_divisions(file_path) as records:
+            list(records)
+
+
+@pytest.mark.parametrize(
+    "invalid_row,match_str",
+    [
+        ("US.NY.001\t\tDistrict\t123456\n", "Missing admin2 name"),
+        ("US.NY.001\tDistrict\t\t123456\n", "Missing admin2 ascii_name"),
+        ("US.NY.001\tDistrict\tDistrict\tnot_an_id\n", "geonameid"),
+        ("US.NY.001\tDistrict\tDistrict\t0\n", "geonameid"),
+        ("US.NY.001\tDistrict\tDistrict\t\n", "geonameid"),
+        ("US.NY.001\tDistrict\tDistrict\t+123\n", "geonameid"),
+        ("US.NY.001\tDistrict\tDistrict\t1_234\n", "geonameid"),
+        ("US.NY.001\tDistrict\tDistrict\t\u0661\u0662\u0663\n", "geonameid"),
+    ],
+)
+def test_parse_admin2_validation_failures(
+    tmp_path: Path,
+    invalid_row: str,
+    match_str: str,
+):
+    file_path = tmp_path / "admin2Codes.txt"
+    file_path.write_text(invalid_row, encoding="utf-8")
+
+    with pytest.raises(MalformedDatasetError, match=match_str):
+        with parse_admin2_divisions(file_path) as records:
+            list(records)
+
+
+def test_parse_admin2_duplicate_compound_code(tmp_path: Path):
+    content = (
+        b"US.NY.001\tDistrict One\tDistrict One\t123456\n"
+        b"US.NY.001\tDuplicate District\tDuplicate District\t234567\n"
+    )
+
+    file_path = tmp_path / "admin2Codes.txt"
+    file_path.write_bytes(content)
+
+    with pytest.raises(
+        MalformedDatasetError,
+        match="Duplicate admin2 compound code",
+    ):
+        with parse_admin2_divisions(file_path) as records:
+            list(records)
+
+
+def test_parse_admin2_duplicate_geoname_id(tmp_path: Path):
+    content = (
+        b"US.NY.001\tDistrict One\tDistrict One\t123456\n"
+        b"US.CA.002\tDistrict Two\tDistrict Two\t123456\n"
+    )
+
+    file_path = tmp_path / "admin2Codes.txt"
+    file_path.write_bytes(content)
+
+    with pytest.raises(
+        MalformedDatasetError,
+        match="Duplicate geonameid",
+    ):
+        with parse_admin2_divisions(file_path) as records:
+            list(records)
+
+
+def test_parse_admin2_does_not_resolve_parent_existence(
+    tmp_path: Path,
+):
+    """Parent resolution belongs to the audit, not the source parser."""
+    content = b"ZZ.UNKNOWN.A01\tSample District\tSample District\t123456\n"
+
+    file_path = tmp_path / "admin2Codes.txt"
+    file_path.write_bytes(content)
+
+    with parse_admin2_divisions(file_path) as records:
+        parsed = list(records)
+
+    assert len(parsed) == 1
+    assert parsed[0].country_code == "ZZ"
+    assert parsed[0].admin1_code == "UNKNOWN"
+    assert parsed[0].admin2_code == "A01"
