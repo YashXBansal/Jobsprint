@@ -1,14 +1,15 @@
 # JobSprint System Architecture
 
-**Architecture snapshot:** 7 December 2026
-**Database migration head:** `0007`
-**Geographic reference rows imported:** 4,117 (252 country records + 3,865 Admin1 subdivisions)
+**Architecture snapshot:** 9 December 2026
+**Recorded database migration head:** `0007`
+**Imported geographic reference rows:** 230,814 (252 countries + 3,865 Admin1 subdivisions + 226,697 populated places)
+**Latest verified pushed application commit:** `1f9e527`
 
-This document records the implemented architecture and explicitly separates active components from database foundations and planned runtime workflows.
+This document separates implemented components, database foundations, service-layer capabilities, runtime-verified HTTP routes, and planned workflows. It does not treat schema presence or DTO definitions as proof of an operational service/API.
 
 ## 1. System Overview
 
-JobSprint is a multi-tenant candidate and job-discovery platform. The architecture prioritizes deterministic processing, provenance, zero-fabrication guardrails, idempotent source ingestion, and explicit human approval for consequential application actions.
+JobSprint is a candidate and job-discovery platform. Its architecture prioritizes deterministic processing, source provenance, zero-fabrication guardrails, conservative identity handling, and explicit human approval for consequential application actions.
 
 ```text
 Candidate / Browser
@@ -16,50 +17,79 @@ Candidate / Browser
         v
 Next.js App Router Frontend
         |
-        | /api/v1/*  (Bearer JWT and/or HttpOnly cookie)
+        | /api/v1/*
         v
 FastAPI Backend
-   |       |        |
-   |       |        +--> LLMProvider / deterministic extraction fallback
-   |       +----------> StorageService (resume files and versions)
-   +------------------> SQLAlchemy services and models
-                            |
-             +--------------+-----------------+
-             |                                |
-             v                                v
-       PostgreSQL                         Redis
-       primary database                   broker/cache infrastructure
-             |
-             +--> candidate/profile/resume data
-             +--> job sources, jobs, source postings, discovery runs
-             +--> geographic places, aliases, regions, posting locations,
-                  remote eligibility and candidate location preferences
+   |                         |
+   |                         +--> LLMProvider / deterministic extraction fallback
+   +----------------------------> StorageService (resume files and versions)
+   +----------------------------> SQLAlchemy services and models
+                                      |
+                                      +--> PostgreSQL (primary database)
+                                      +--> Redis (cache/broker infrastructure)
+
+ATS service-layer path (partially implemented; not yet an HTTP workflow):
+
+Submitted supported ATS URL
+        |
+        v
+Job URL Resolver (implemented)
+        |
+        v
+Targeted ATS Connector (implemented)
+        |
+        v
+RawJobPosting
+        |
+        v
+JobNormalizer + EntryLevelClassifier (implemented)
+        |
+        v
+Job Ingestion Service + transactional persistence (Phase 2.2.3; not started)
+        |
+        v
+JobSource / Job / JobSourcePosting / posting location / remote eligibility
 ```
 
-Docker Compose currently defines PostgreSQL, Redis, backend, and frontend services. Celery is present as a backend dependency, but the current `docker-compose.yml` inspected for this snapshot does not define a dedicated Celery worker service. Do not assume asynchronous discovery execution is active solely because Redis and the Celery package are present.
+Docker Compose defines PostgreSQL, Redis, backend, and frontend services. Celery is present as a backend dependency, but the inspected Compose configuration does not define a dedicated Celery worker service. Redis/Celery presence and database lease/outbox tables do not establish that background discovery, an outbox dispatcher, or scheduled ingestion is operational.
 
-## 2. Service Boundaries
+## 2. Current Phase 2 Numbering
+
+The current Phase 2 roadmap uses one consistent sequence:
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **2.1** | ATS connector and discovery foundation: schema, provider adapters, normalization/classification, and geographic reference-data foundation | Complete |
+| **2.2.1** | ATS URL resolver and request/response schemas | Complete |
+| **2.2.2** | Targeted retrieval for Greenhouse, Lever, and Ashby | Complete |
+| **2.2.3** | Job ingestion service and transactional persistence | Next; not started |
+| **2.2.4** | Authenticated Jobs API | Pending |
+| **2.2.5** | End-to-end integration and regression | Pending |
+
+Older working notes split the foundation across separate labels for schema, connectors, normalization, and GeoNames. This architecture consolidates those completed capabilities under Phase 2.1. The 2.2.1–2.2.5 numbering is the active manual ATS URL-ingestion sequence.
+
+## 3. Service Boundaries
 
 ### Frontend — `frontend/`
 
 - Next.js App Router, React, TypeScript, and Tailwind CSS.
 - Public login/onboarding surfaces are separated from authenticated application routes.
-- Authenticated shell includes shared navigation and pages for dashboard, profile, and Resume Lab. Earlier Phase 2 notes also describe job-discovery/dossier surfaces, but their current runtime integration has not been verified in this review.
-- API calls use the frontend API helper; exact authentication behavior is governed by the current backend configuration.
+- Dashboard, profile, and Resume Lab surfaces form the established application foundation.
+- Job-discovery/dossier UI integration is not claimed as a verified end-to-end path in this snapshot.
 
-### Backend API — `backend/app/`
+### Backend API — `backend/app/api/`
 
 - FastAPI with Pydantic v2 request/response validation.
 - SQLAlchemy 2.0 ORM and Alembic migrations.
-- Versioned API routes are mounted under `/api/v1`; the health route is registered at `/health`.
-- Database sessions are created through `app.core.database.SessionLocal`; request dependencies close sessions after use.
-- **Live route check (7 December 2026):** OpenAPI listed authentication (`/auth/*`) and profile/resume (`/profile*`) routes only. No `/jobs*` or discovery routes were registered in the running schema. See `docs/API_SPEC.md` for the verified path list.
+- Versioned routes are mounted under `/api/v1`; the health route is registered at `/health`.
+- Database sessions use `app.core.database.SessionLocal`; request dependencies yield and close sessions.
+- The latest evidenced live OpenAPI inspection is dated **7 December 2026**. It listed authentication and profile/resume routes only; no `/jobs*` or discovery routes were registered. The 9 December resolver/connector checkpoint did not add API route files or register job routes. Recheck OpenAPI when the Jobs API is implemented.
 
 ### Storage — `StorageService`
 
 - Local development storage is mounted at `/app/storage` through the `resume_storage` Docker volume.
-- Resume files are user-scoped and SHA-256 deduplicated according to the storage service design.
-- A storage abstraction is retained so a different backing store can be introduced without changing domain services.
+- Resume files are user-scoped and SHA-256 deduplicated according to the storage-service design.
+- A storage abstraction separates domain services from the backing store.
 
 ### AI / extraction — `LLMProvider` and `ResumeParser`
 
@@ -67,36 +97,53 @@ Docker Compose currently defines PostgreSQL, Redis, backend, and frontend servic
 - Structured extraction uses schema validation and deterministic fallback behavior.
 - Candidate-sensitive values remain unconfirmed until reviewed by the candidate.
 
-### Job connector layer — `backend/app/services/connectors/`
+### ATS connector layer — `backend/app/services/connectors/`
 
-- `BaseConnector` provides shared request behavior, timeout/retry handling, and connector error types.
+- `BaseConnector` provides shared HTTP request behavior, timeout/retry handling, redirect control, and connector error types.
 - `RawJobPosting` is the provider-independent intermediate representation.
-- Greenhouse, Lever, and Ashby connectors translate provider payloads into that representation.
-- Lever supports global and EU API regions.
-- Ashby postings may not provide a stable external job ID; the data model therefore permits `external_job_id = NULL`, with canonical URL used as an alternate identity path.
-- These adapters are service-layer components. Their presence does not mean job-discovery HTTP routes, source orchestration, or end-to-end UI integration are active.
-- Manual URL extraction is not verified as implemented; the 7 December 2026 backend code search did not find JSON-LD `JobPosting`, OpenGraph, or ATS URL extraction logic.
+- `ConnectorSourceConfig` carries provider, company name, board identifier, and API region.
+- Greenhouse, Lever, and Ashby connectors translate provider payloads into `RawJobPosting` records.
+- Lever supports global and EU API hosts.
+- Ashby may not provide a stable external job ID; `external_job_id` is nullable and canonical posting URL is the alternate identity.
+- Board-discovery methods retain their existing redirect behavior. Newly added targeted retrieval methods disable redirects.
+
+#### Targeted retrieval behavior
+
+- **Greenhouse:** individual posting retrieval by resolved job ID and board metadata retrieval.
+- **Lever:** individual posting retrieval by resolved posting ID through the global or EU API host.
+- **Ashby:** one public-board retrieval followed by exact matching of the requested canonical posting URL; Ashby `external_job_id` remains `None`.
+
+These are service-layer methods, not HTTP endpoints. They do not by themselves orchestrate persistence or expose a user-facing ingestion route.
+
+### ATS URL resolver — `backend/app/services/job_url_resolver.py`
+
+`resolve_job_url()` accepts supported ATS posting URLs for Greenhouse, Lever, and Ashby and returns a `ResolvedJobUrl` with provider, board token, region, available external ID/path identifier, original and normalized submitted URLs, canonical posting URL, apply-path flag, API endpoint, and stripped tracking parameters.
+
+The resolver uses explicit user-submitted hostname allowlists, separate from outbound API hosts. It requires HTTPS, rejects credentials and disallowed/malformed ports, validates path/identity structure, bounds URL/query lengths, and preserves non-tracking and unknown query parameters unless provider-specific canonical rules exclude them. It is a resolver for supported ATS URLs, not a general-purpose career-page scraper or JSON-LD/OpenGraph parser.
 
 ### Job normalization and eligibility — `job_normalizer.py`, `entry_level_classifier.py`
 
-- `JobNormalizer` converts raw connector records into a provider-independent normalized representation.
-- It handles title/URL/location normalization, employment/workplace mapping, description fields, salary validation, skill extraction, and deterministic deduplication inputs.
-- `EntryLevelClassifier` independently evaluates entry-level evidence and returns a classification, confidence, reason, and matched signals.
-- Both are designed as stateless, deterministic transformations without database writes, external API calls, or candidate profile dependencies.
+- `JobNormalizer` converts a `RawJobPosting` and `ConnectorSourceConfig` into a provider-independent `NormalizedJob`.
+- It handles title normalization, canonical URL normalization, source/apply URL separation, location text normalization, employment/workplace mapping, descriptions, timestamps, salary validation, deterministic `dedupe_key`, and copied raw payload.
+- `EntryLevelClassifier` evaluates title and description signals and returns classification, confidence, reason, and matched signals.
+- These are deterministic transformation layers without database writes or external ATS requests.
+
+**Canonical URL boundary:** the URL resolver's `canonical_posting_url` is the authoritative posting identity for manual ATS ingestion. `JobNormalizer` independently normalizes the connector's `source_url`; its result must not silently overwrite the resolver's canonical URL. This distinction matters, for example, because the resolver applies provider-aware query handling while the generic normalizer uses its own URL rules.
 
 ### GeoNames reference-data subsystem — `backend/app/services/geonames/`
 
-- Manifest parsing and schema validation.
-- Chunked SHA-256 and byte-size verification.
+- Strict manifest parsing and schema validation.
+- SHA-256 and byte-size verification.
 - Safe dataset filename/path checks and symlink rejection.
 - Strict UTF-8 streaming TSV and ZIP-member reading without extracting archives.
-- Country and Admin1 record parsing.
+- Country, Admin1, and populated-place parsing and import.
 - Unicode-aware canonical geographic-name normalization.
-- Country/Admin1 persistence importers with explicit transaction ownership.
+- Read-only Admin2 audit and explicitly gated district-import functions.
+- Importer transaction ownership remains with the caller; importers flush but do not commit or roll back.
 
-## 3. Database and Migration Architecture
+## 4. Database and Migration Architecture
 
-PostgreSQL is the application database. SQLite is used by the backend test fixture. JSON-bearing ORM models use the shared cross-dialect `JSONType` abstraction (PostgreSQL JSONB variant, SQLite JSON) where supported by the model definitions.
+PostgreSQL is the application database. SQLite is used by the backend test fixture. JSON-bearing ORM models use `JSONType` (PostgreSQL JSONB variant and SQLite JSON) where declared.
 
 ### Migration history
 
@@ -104,13 +151,13 @@ PostgreSQL is the application database. SQLite is used by the backend test fixtu
 |---|---|
 | `0001` | Initial Phase 1 schema: users, candidate profiles, education, skills, projects, certifications, resumes, resume versions, and audit logs. |
 | `0002` | Adds project dates and certification details. |
-| `0003` | Adds Phase 2 job discovery tables: job sources, jobs, source postings, job skills, and discovery runs. |
-| `0004` | Adds non-negative constraints for job experience and salary-related values. |
-| `0005` | Adds discovery/location enhancements, including source API region and requisition/snapshot metadata plus geographic, posting-location, remote-eligibility, region, preference, lease, and outbox schema foundations. |
-| `0006` | Adds geographic `identity_key`, curation/provenance and resolution metadata, and backfills stable identity values for existing places. |
-| `0007` | Adds nullable geographic population and GeoNames alternate-name provenance/flags with language-aware uniqueness rules. |
+| `0003` | Adds job sources, jobs, source postings, job skills, and discovery runs. |
+| `0004` | Adds non-negative constraints for job experience and salary values. |
+| `0005` | Adds source API region, requisition/snapshot metadata, leases/outbox, geographic places, posting locations, remote eligibility, regions/memberships, and candidate location preferences. |
+| `0006` | Adds geographic identity keys, curation/provenance and posting-location resolution metadata. |
+| `0007` | Adds geographic population and GeoNames alternate-name provenance/flags with language-aware uniqueness. |
 
-The currently inspected database reported `0007 (head)`.
+The recorded migration head is `0007`. The Phase 2.2.1 and 2.2.2 work did not add a migration.
 
 ### Phase 1 entities
 
@@ -129,209 +176,166 @@ The profile is user-scoped. Resume versions preserve original file metadata and 
 
 ### Job discovery entities
 
-- `JobSource` — configured provider/company board source and source lifecycle metadata.
-- `Job` — canonical job-level aggregate.
-- `JobSourcePosting` — source-specific representation of a job from one ATS posting.
+- `JobSource` — provider/company board source and source lifecycle metadata.
+- `Job` — job-level aggregate.
+- `JobSourcePosting` — provider-specific posting identity and source data.
 - `JobSkill` — extracted skill relationship for a job.
-- `DiscoveryRun` — source/batch discovery execution tracking.
+- `DiscoveryRun` — source/batch discovery tracking.
+- `SourceExecutionLease` and `TransactionalOutbox` — database foundations; operational worker/dispatcher behavior is not asserted.
+- `JobSourcePostingLocation` and `JobSourcePostingRemoteEligibility` — posting-level physical location and remote eligibility structures.
 
-Migration `0005` adds schema support for source regions, requisition IDs, normalized source snapshots, source execution leases/outbox, location, and remote eligibility. The exact operational state of each asynchronous worker/orchestration behavior must be verified against current service/task/router code; schema existence alone does not prove worker activation.
+### Source and posting identity rules
+
+`JobSource` is identified by provider, API region, and board identifier when a board identifier exists. For sources without a board identifier, a partial unique index enforces provider/region/careers-URL uniqueness when the careers URL is present.
+
+`JobSourcePosting` has database uniqueness constraints on:
+
+- `(source_id, external_job_id)`
+- `(source_id, canonical_url)`
+
+For Ashby, `external_job_id` may be `NULL`, so canonical URL is the usable posting identity. The database constraints are the final guard against duplicate postings.
+
+`Job.dedupe_key` is indexed but **not unique**. It is a soft matching signal, not a source identity key and not authorization to merge jobs. For the current Phase 2.2 manual-ingestion scope, a genuinely new source posting is persisted as its own `Job`; cross-source merging is deferred until a separate matching policy is designed.
+
+`JobSourcePosting` stores `content_hash`, `content_hash_version`, `normalized_snapshot`, and `raw_payload`, as well as first/last-seen, verification, and closure timestamps. The snapshot and raw payload serve different purposes: the normalized snapshot supports stable downstream processing; the raw payload preserves source evidence.
+
+### Database session and transaction conventions
+
+`SessionLocal` is configured with `autocommit=False` and `autoflush=False`. The `get_db()` dependency yields a session and closes it; it does not itself commit a write transaction. A service that owns a write operation must define its commit/rollback boundary explicitly.
+
+The existing GeoNames importers demonstrate caller-owned transactions: the caller uses `with session.begin():`, while importer functions flush and do not commit or roll back.
+
+**Planned Phase 2.2.3 transaction boundary (not yet implemented):** resolve and fetch from the ATS before opening the database write transaction; then persist the source, job, posting, and related location/remote-eligibility rows atomically. Any failure must roll back the complete write. The HTTP request must not hold a database write transaction open while waiting on an external ATS.
+
+## 5. Geographic Entities and Identity
 
 ### Geographic entities
 
-#### `GeographicPlace` / `geographic_places`
-
-The place model supports country, subdivision, city, and district tiers. Relevant fields include:
-
-- UUID primary key.
-- `identity_key` — deterministic natural identity, unique.
-- `name` and `normalized_name`.
-- `place_type`.
-- `country_code` (ISO 3166-1 alpha-2).
-- `subdivision_code` (nullable; only set when an ISO 3166-2 mapping is actually verified).
-- `parent_place_id` self-reference for hierarchy.
-- Latitude/longitude.
-- `geonames_id` with uniqueness.
-- Nullable `population`.
-- `is_curated` protection flag.
-
-#### `GeographicPlaceAlias` / `geographic_place_aliases`
-
-Stores alternate names and their provenance, including language, GeoNames alternate-name ID, source classification, and preferred/short/colloquial/historic/curated flags. Migration `0007` refines uniqueness to account for language and nullable language values. The alias schema is present, but the `alternateNamesV2.zip` dataset has not been imported in this snapshot.
-
-#### Regions and posting-level geography
-
+- `GeographicPlace` supports country, subdivision, city, and district tiers, with deterministic `identity_key`, name/normalized name, ISO country code, optional subdivision code, parent, coordinates, GeoNames ID, population, and curation flag.
+- `GeographicPlaceAlias` stores alternate names and provenance/language/quality flags. The schema exists; the `alternateNamesV2.zip` import is not complete.
 - `GeographicRegion` and `GeographicRegionMembership` represent named regions/metros and member places.
-- `JobSourcePostingLocation` supports multiple office locations per source posting, ordinal ordering, a place reference, raw text, and resolution status.
-- `JobSourcePostingRemoteEligibility` stores remote mechanics separately from geographic scope, including allowed countries/regions where applicable.
-- `CandidateLocationPreference` stores candidate location preferences independently of a job's physical location or remote eligibility.
+- `JobSourcePostingLocation` supports multiple posting locations, ordinal ordering, raw text, optional place/region reference, and resolution status.
+- `JobSourcePostingRemoteEligibility` separates remote mode from geographic scope and allowed-country/region lists.
+- `CandidateLocationPreference` stores candidate preferences separately from job location and eligibility.
 
-## 4. Geographic Identity and Hierarchy Rules
+### Canonical identity and hierarchy rules
 
-Canonical identity policy:
-
-| Entity | Identity key | Notes |
+| Entity | Identity key | Rule |
 |---|---|---|
 | Country | `country:<ISO_ALPHA2>` | Example: `country:IN`. |
-| Admin1 subdivision without a verified ISO crosswalk | `geoname:<geonames_id>` | `subdivision_code` remains `NULL`. |
-| Subdivision with a separately verified ISO 3166-2 mapping | `iso3166-2:<FULL_CODE>` | Only use after authoritative crosswalk verification; not populated by the current snapshot. |
-| Future GeoNames city/district | `geoname:<geonames_id>` | Planned for later import tiers. |
-| Historical backfilled row without an external canonical identity | `legacy:place:<uuid>` | Reserved for legacy rows; not assigned to new source imports. |
+| Admin1 without verified ISO crosswalk | `geoname:<geonames_id>` | `subdivision_code` remains `NULL`. |
+| Subdivision with independently verified ISO 3166-2 mapping | `iso3166-2:<FULL_CODE>` | Only after authoritative crosswalk validation. |
+| GeoNames city/district | `geoname:<geonames_id>` | External GeoNames identity. |
+| Legacy row with no canonical external identity | `legacy:place:<uuid>` | Backfill-only identity. |
 
-Country rows have no parent. An Admin1 subdivision points to the country row UUID. Future cities should link to a subdivision when a valid subdivision parent exists, otherwise to the country. Districts should only be imported where country-specific Admin2 hierarchy semantics are verified.
+Country rows have no parent. Admin1 subdivisions point to a country. Imported cities point to an Admin1 subdivision where a valid parent was resolved, otherwise to the country. Districts require verified, country-specific Admin2 hierarchy semantics. Raw GeoNames Admin1 codes are not ISO 3166-2 codes; no automatic FIPS/GeoNames-to-ISO substitution is allowed.
 
-The raw GeoNames Admin1 code is not itself an ISO 3166-2 code. No automatic FIPS-to-ISO or GeoNames-code-to-ISO substitution is allowed.
+## 6. GeoNames Snapshot and Import Safety
 
-## 5. GeoNames Dataset Verification and Import Flow
-
-### Dataset directory and container mapping
-
-```text
-backend/data/geonames/                 # host path
-    manifest.json                      # tracked in Git
-    countryInfo.txt                    # ignored raw source file
-    admin1CodesASCII.txt               # ignored raw source file
-```
-
-The existing Docker bind mount `./backend:/app` exposes this directory inside the backend container at `/app/data/geonames/`. `docker-compose.yml` did not require a new volume for this dataset.
-
-The root `.gitignore` rule ignores `/backend/data/geonames/*` and explicitly re-includes `manifest.json`. Raw downloads are excluded from Git; the manifest is versioned.
-
-### Manifest contract
-
-The strict manifest schema contains:
-
-- `schema_version`
-- `snapshot_id`
-- `retrieved_at` (UTC)
-- `files`, each with `source_url`, `sha256`, and `size_bytes`
-- ZIP entries may additionally declare `expected_members`
-
-The loader validates exact keys, JSON syntax/UTF-8, duplicate JSON keys, timestamp timezone, HTTPS source URL, safe basenames, 64-character SHA-256 syntax, integer byte sizes, and ZIP member declarations. Verification rejects missing files, symlinks, unsafe/out-of-root paths, size mismatches, and checksum mismatches.
-
-### Reader and parser boundaries
-
-- Readers stream TSV rows and ZIP members without loading full large datasets into memory.
-- UTF-8 decoding is strict; invalid bytes are not silently replaced.
-- ZIP member names are checked against manifest declarations; archives are validated without extracting members to disk.
-- Parsers map positional source columns to typed country/Admin1 records, validate required fields and numeric values, reject duplicates, and report line context.
-- `ascii_name` from Admin1 parser records is not currently persisted by the Admin1 importer.
-
-### Normalization rules
-
-`normalize_geographic_name` uses Unicode normalization and case folding with script-aware combining-mark treatment. Latin diacritics attached to Latin bases are normalized away for lookup; combining marks in non-Latin scripts are preserved where needed, as are ZWJ/ZWNJ. Punctuation/symbols become separators, whitespace is collapsed, control characters are discarded, and empty/invalid or over-length normalized values are rejected rather than silently truncated.
-
-The implementation sequence recorded for this geographic track is:
-
-- **2.4B.2.1 — Migration 0007 / ORM update:** nullable population on places and GeoNames alternate-name provenance/flags and uniqueness metadata on aliases.
-- **2.4B.2.2 — Dataset infrastructure:** exception hierarchy, strict manifest loading and checksum verification, streaming TSV/ZIP readers, parser validation, and the GeoNames infrastructure tests.
-- **2.4B.2.3 — Country/Admin1 import:** transaction-owned imports for country and first-level subdivision reference data.
-
-The earlier identity/resolution schema foundation is migration `0006`.
-
-### Import transaction and reconciliation
-
-The importer caller owns the database transaction:
-
-```python
-with SessionLocal() as session:
-    with session.begin():
-        import_countries(session, country_file)
-        import_admin1_divisions(session, admin1_file)
-```
-
-The importer functions call `flush()` but do not commit or roll back. The first import was performed in one transaction; any exception before the transaction boundary exited would roll back both datasets.
-
-Identity reconciliation queries for either the canonical `identity_key` or incoming `geonames_id`. It inserts on no match, updates a single coherent match, claims an incoming GeoNames ID only where the existing value is `NULL`, and raises a persistence conflict for split-brain/different-identity/different-non-null-ID cases. Structural invariants are checked before curated-row protection. Curated place rows are counted but not overwritten.
-
-Country import updates source-authoritative country name/normalized-name/population values and can clear population when the source snapshot is null. Admin1 import updates name/normalized name and claims a null GeoNames ID; it preserves existing population and coordinates. New Admin1 rows currently have null population and coordinates.
-
-## 6. Current GeoNames Snapshot and Verified Database State
+### Imported snapshot
 
 Snapshot ID: `geonames-reference-2026-12-07`
-Retrieved at: `2026-12-07T08:55:40Z`
+Manifest: `backend/data/geonames/manifest.json`
 
 | Dataset file | Bytes | SHA-256 |
 |---|---:|---|
 | `countryInfo.txt` | 32,112 | `79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04` |
 | `admin1CodesASCII.txt` | 151,571 | `2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3` |
+| `cities500.zip` | 13,952,501 | `16f8d6af2fc976d7a3f0de3deeb0864d2d26c0a3cfe7ab4349d1230c32981965` |
 
-Verified persistence totals:
+Verified imported totals:
 
 | Place type | Rows |
 |---|---:|
 | Country | 252 |
-| Subdivision (Admin1) | 3,865 |
-| **Total** | **4,117** |
+| Admin1 subdivision | 3,865 |
+| City/locality | 226,697 |
+| **Total** | **230,814** |
 
-Post-import read-only verification reported:
+The city/locality import produced 356 country-parent rows and 226,341 Admin1-parent rows. It recorded zero invalid city-parent relationships, missing city GeoNames IDs, missing coordinates, or duplicate GeoNames IDs. No ISO 3166-2 codes were assigned to imported Admin1 rows.
 
-- Orphaned subdivisions: `0`
-- Country-code/parent mismatches: `0`
-- Invalid canonical identities: `0`
-- Missing GeoNames IDs: `0`
-- Countries represented in Admin1 dump: `228`
-- India Admin1 records in this snapshot: `36`
+### Admin2 audit status
 
-## 7. Discovery, Deduplication, and Remote-Eligibility Principles
+A read-only Admin2 candidate audit covered 47,751 records. Parent verification gates were marked verified and identity-collision checks reported no existing match. `CD.06.00` remains a special-case record in the audit. No district rows were inserted by this audit. Automatic Admin2 insertion is intentionally blocked, and automatic city re-parenting is not authorized. The audit is evidence for review, not an import approval.
 
-The Phase 2 design separates source postings from canonical jobs:
+### Dataset and importer boundaries
 
-- A `Job` is the cross-source canonical aggregate.
-- A `JobSourcePosting` preserves each provider's representation and source-specific fields.
-- Content hashes should be deterministic and versioned so meaningful changes can be detected without treating fetch timestamps as content changes.
-- Deduplication should be conservative. Similar titles alone are not sufficient to merge roles; requisition identifiers, canonical URLs, company/title/employment/workplace agreement, and description evidence are stronger signals.
-- Source-specific data should remain attached to the source posting. Canonical job fields are derived/aggregated and must not erase conflicting provider-specific evidence.
-- `is_prospect` talent-pool entries should not be silently treated as actionable job openings.
+- `manifest.json` pins source URLs, hashes, sizes, and optional ZIP member expectations.
+- Readers stream UTF-8 TSV/ZIP data without extracting archives; parsers validate required fields, numeric values, duplicates, and line context.
+- `normalize_geographic_name` uses Unicode normalization/case folding and script-aware handling of combining marks and joiners.
+- Country, Admin1, and populated-place persistence is performed through caller-owned transactions. Importers call `flush()`; they do not commit/rollback.
+- Admin2 remains report-only unless a separately authorized policy is established. Do not describe the read-only audit as a district import.
 
-Physical locations and remote eligibility are distinct:
+## 7. Discovery, Deduplication, and Remote Eligibility
 
-- `JobSourcePostingLocation` records physical office/work locations, including multiple locations and unresolved/ambiguous statuses.
-- `JobSourcePostingRemoteEligibility` records remote mode (onsite, hybrid, fully remote, or unknown) separately from geographic scope (none, worldwide, country list, region list, or unknown).
+The data model separates a job-level record from source-specific posting evidence. For the current manual-ingestion milestone, the operational policy is conservative:
+
+- Match an existing posting using source plus external ID when the ID exists, and source plus resolver-provided canonical URL.
+- If those identity paths resolve to different existing posting records, fail safely; do not merge them.
+- Use the database unique constraints as the final defense against concurrent duplicate writes.
+- Preserve first-seen time and refresh last-seen/verification time on a repeated observation.
+- Keep normalized snapshots and raw provider payloads separate.
+- Do not merge distinct `Job` rows solely because their `dedupe_key` matches. Cross-source matching is a later, separately specified feature.
+- Do not treat `is_prospect` talent-pool entries as actionable job openings without an explicit policy.
+
+Physical location and remote eligibility remain distinct:
+
+- `JobSourcePostingLocation` stores physical work-location text and optional geographic resolution. Unresolved/ambiguous states must remain explicit.
+- `JobSourcePostingRemoteEligibility` stores remote mode (`onsite_only`, `hybrid`, `fully_remote`, or `unknown`) separately from scope (`none`, `worldwide`, `country_list`, `region_list`, or `unknown`).
 - A generic `Remote` label is not proof of worldwide eligibility.
-- A company headquarters address is not automatically a work-location or remote-eligibility restriction.
+- A company headquarters address is not automatically a job location or remote-eligibility boundary.
 
-These are the architectural invariants for the location/discovery pipeline. Do not claim the complete live resolver/classifier pipeline is wired until its service and integration tests are verified.
+**Phase 2.2.3 planned behavior:** create unresolved posting-location records from available raw location text and conservative remote-eligibility defaults. No live location-resolution pipeline is claimed yet.
 
 ## 8. Zero-Fabrication and Human-Control Invariants
 
 - Never infer work authorization, sponsorship needs, graduation status, or demographic answers.
 - Extracted resume facts remain unverified until candidate confirmation.
 - Do not classify personal projects or virtual job simulations as full-time corporate employment.
-- Deterministic eligibility evidence must be explainable and distinguish unknown/conflicting cases from positive/negative classification.
-- Never submit an application without an explicit persisted human approval record.
-- Never infer remote geographic scope from the candidate's preferred locations or from an unqualified `Remote` string.
+- Eligibility classification must remain explainable and preserve unknown/conflicting evidence.
+- Never submit an application without an explicit persisted human-approval record.
+- Never infer remote geographic scope from candidate preferences or an unqualified `Remote` string.
 - Never silently assign official ISO subdivision codes from unverified source codes.
+- Never fabricate a company name from an ATS board token when creating a source.
 
-## 9. Testing and Verification Strategy
+## 9. Testing and Verification
 
-- Backend model/API/service tests use the configured SQLite test database where possible; PostgreSQL-specific behavior and migrations are verified against the Compose PostgreSQL service.
-- Connector tests mock HTTP responses to isolate provider parsing from external availability.
-- GeoNames tests use temporary synthetic datasets and do not require external downloads or production database writes.
-- Importer tests validate insert/update idempotency, canonical identity reconciliation, parent hierarchy, curated-row protection, and transaction rollback.
+- Backend tests use the configured SQLite fixture where possible; foreign-key enforcement is enabled for SQLite connections.
+- The `db_session` fixture creates tables for a test and drops them after the test. It uses a SQLAlchemy session with `autocommit=False` and `autoflush=False`.
+- Connector tests mock HTTP responses and do not require live ATS availability.
+- GeoNames tests use controlled fixtures/synthetic datasets and do not require production database writes.
 
-Latest recorded verification for this snapshot:
+Latest recorded verification for the current URL-resolution/targeted-retrieval checkpoint:
 
 | Test scope | Result |
 |---|---:|
-| Importer tests | 34 passed |
-| GeoNames test package | 150 passed |
-| Full backend suite | 314 collected; all passed |
-| Alembic current | `0007 (head)` |
+| URL resolver module | 59 passed |
+| Focused ATS connector + URL resolver selection | 133 passed |
+| Full backend suite | 526 passed, 3 warnings |
+| Recorded migration head | `0007` |
 
-## 10. Known Gaps / Next Architectural Steps
+The full suite completed and printed its final passing summary. Warnings were present but did not fail the run.
 
-1. City dataset selection and import (`cities1000.zip` or another defined population scope).
-2. Admin2/district data only where the source hierarchy is trustworthy and explicitly mapped.
-3. `alternateNamesV2.zip` ingestion into `GeographicPlaceAlias` with provenance and language flags.
-4. Authoritative ISO 3166-2 crosswalk validation before setting `subdivision_code`.
-5. Global location tokenization, country/subdivision/city matching, alias lookup, confidence scoring, and ambiguity preservation.
-6. Live integration of structured posting locations and remote eligibility into the ATS normalization/persistence flow.
-7. Implement and register the job-discovery HTTP API, connect ATS adapters to persistence/orchestration, and verify the end-to-end frontend flow; the live OpenAPI schema currently exposes no job routes.
-8. Implement and test manual URL extraction if it remains in scope.
-9. Verify discovery orchestration, Celery worker deployment, outbox dispatcher, and any `/discovery/runs` APIs before documenting them as operational.
-10. Downstream job matching/scoring, resume tailoring, approval-gated application automation, tracking, notification, and analytics phases.
+## 10. Current Implementation Checkpoints
 
-## 11. GeoNames Attribution
+| Commit | Change | State |
+|---|---|---|
+| `0ee565d` | `feat(geonames): add read-only Admin2 district audit` | Pushed to `origin/main` |
+| `1f9e527` | `feat(ingestion): add ATS-targeted job URL retrieval` | Pushed to `origin/main` |
+
+Commit `1f9e527` includes the URL resolver, job-ingestion request/response schemas, targeted ATS retrieval changes, and focused tests. It does not include the ingestion persistence service or Jobs API.
+
+## 11. Next Architectural Steps
+
+1. **2.2.3 — Job ingestion service and transactional persistence:** connect resolver, targeted connectors, normalizer, classifier, source/job/posting models, posting locations, and remote eligibility under one atomic write boundary.
+2. **2.2.4 — Authenticated Jobs API:** add routes only after service contracts and failure semantics are stable; verify the registered OpenAPI schema.
+3. **2.2.5 — End-to-end integration and regression:** exercise URL submission through persistence and API response, including duplicate/concurrency/error/rollback cases.
+4. Complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification.
+5. Keep Admin2 import blocked until country-specific hierarchy mappings and identity gates receive explicit authorization.
+6. Implement broader location tokenization/resolution and ambiguity/confidence handling.
+7. Design and verify bulk discovery orchestration, worker deployment, and outbox dispatch before describing them as active.
+8. Continue downstream matching/scoring, resume tailoring, approval-gated application automation, tracking, notification, and analytics.
+
+## 12. GeoNames Attribution
 
 This product includes GeoNames geographical data made available under the Creative Commons Attribution 4.0 License (CC BY 4.0): <https://creativecommons.org/licenses/by/4.0/>. GeoNames data is provided as-is without warranty. Source: <https://www.geonames.org/>.
