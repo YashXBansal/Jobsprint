@@ -40,3 +40,9 @@ class PersistenceConflictError(GeographicDatasetError):
     """Raised when an incoming geographic record conflicts with existing database identities."""
 
     pass
+
+
+class DistrictInsertionNotAuthorizedError(PersistenceConflictError):
+    """Raised whenever automatic Admin2 district insertion is requested; persistence is prohibited."""
+
+    pass
