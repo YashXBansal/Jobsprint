@@ -90,6 +90,271 @@ def test_ashby_successful_retrieval():
     assert postings[0].salary_period == "yearly"
 
 
+def test_ashby_board_fetch_postings_follows_redirects():
+    requested_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if str(request.url) == "https://api.ashbyhq.com/posting-api/job-board/company?includeCompensation=true":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://api.ashbyhq.com/posting-api/job-board/company-new?includeCompensation=true"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jobs": [
+                    {
+                        "title": "Software Engineer",
+                        "jobUrl": "https://jobs.ashbyhq.com/company-new/job-1",
+                        "isListed": True,
+                    }
+                ]
+            },
+        )
+
+    connector = AshbyConnector(transport=httpx.MockTransport(handler))
+    config = ConnectorSourceConfig(ats_provider="ashby", company_name="Company", board_identifier="company")
+    postings = connector.fetch_postings(config)
+
+    assert len(postings) == 1
+    assert postings[0].title == "Software Engineer"
+    assert len(requested_urls) == 2
+
+
+def test_ashby_lookup_listed_and_unlisted_exact_match_and_no_match():
+    unlisted_item = {
+        "title": "Unlisted Secret Role",
+        "jobUrl": "https://jobs.ashbyhq.com/company/Secret-Role-42/",
+        "isListed": False,
+        "location": "Remote",
+    }
+    listed_item = {
+        "title": "Listed Role",
+        "jobUrl": "https://jobs.ashbyhq.com/company/listed-role-1",
+        "isListed": True,
+        "location": "NYC",
+    }
+    payload = {"jobs": [listed_item, unlisted_item]}
+
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=payload))
+    connector = AshbyConnector(transport=transport)
+    config = ConnectorSourceConfig(ats_provider="ashby", company_name="Company", board_identifier="company")
+
+    # fetch_postings continues to exclude unlisted postings
+    listed_only = connector.fetch_postings(config)
+    assert [p.title for p in listed_only] == ["Listed Role"]
+
+    # Manual lookup matches unlisted posting by canonical jobUrl (preserving path case, stripping trailing slash/fragment)
+    matched_unlisted = connector.lookup_posting_by_canonical_url(
+        config,
+        "https://jobs.ashbyhq.com/company/Secret-Role-42#overview",
+    )
+    assert matched_unlisted is not None
+    assert matched_unlisted.title == "Unlisted Secret Role"
+    assert matched_unlisted.external_job_id is None
+    assert matched_unlisted.raw_payload == unlisted_item
+    assert matched_unlisted.raw_payload["isListed"] is False
+
+    # Case mismatch in posting path does NOT match
+    assert (
+        connector.lookup_posting_by_canonical_url(
+            config,
+            "https://jobs.ashbyhq.com/company/secret-role-42",
+        )
+        is None
+    )
+
+    # Manual lookup also matches listed posting
+    matched_listed = connector.lookup_posting_by_canonical_url(
+        config,
+        "https://jobs.ashbyhq.com/company/listed-role-1",
+    )
+    assert matched_listed is not None
+    assert matched_listed.title == "Listed Role"
+    assert matched_listed.external_job_id is None
+
+    # Non-matching posting slug returns None rather than guessing
+    assert (
+        connector.lookup_posting_by_canonical_url(
+            config,
+            "https://jobs.ashbyhq.com/company/different-role",
+        )
+        is None
+    )
+
+
+def test_ashby_lookup_accepts_explicit_port_443_identity():
+    connector = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"jobs": []})))
+    submitted_norm = connector._normalize_ashby_job_url("HTTPS://JOBS.ASHBYHQ.COM:443/company/Role-Slug/#top")
+    provider_norm = connector._normalize_ashby_job_url("https://jobs.ashbyhq.com/company/Role-Slug")
+    assert submitted_norm == provider_norm == "https://jobs.ashbyhq.com/company/Role-Slug"
+
+    payload = {
+        "jobs": [
+            {
+                "title": "Port 443 Role",
+                "jobUrl": "https://jobs.ashbyhq.com/company/Role-Slug",
+                "isListed": False,
+            }
+        ]
+    }
+    lookup_connector = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload)))
+    config = ConnectorSourceConfig(ats_provider="ashby", company_name="Company", board_identifier="company")
+    posting = lookup_connector.lookup_posting_by_canonical_url(
+        config,
+        "HTTPS://JOBS.ASHBYHQ.COM:443/company/Role-Slug/#top",
+    )
+    assert posting is not None
+    assert posting.title == "Port 443 Role"
+
+
+def test_ashby_lookup_unknown_query_parameter_results_in_no_match():
+    """
+    Documented conservative behavior: unknown query parameters are NOT stripped or guessed.
+    If the submitted canonical URL has an extra query parameter absent from the provider's jobUrl,
+    lookup_posting_by_canonical_url returns None.
+    """
+    payload = {
+        "jobs": [
+            {
+                "title": "Backend Engineer",
+                "jobUrl": "https://jobs.ashbyhq.com/company/backend-engineer",
+                "isListed": True,
+            }
+        ]
+    }
+    connector = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload)))
+    config = ConnectorSourceConfig(ats_provider="ashby", company_name="Company", board_identifier="company")
+
+    assert (
+        connector.lookup_posting_by_canonical_url(
+            config,
+            "https://jobs.ashbyhq.com/company/backend-engineer?utm_source=linkedin",
+        )
+        is None
+    )
+
+
+def test_ashby_lookup_rejects_empty_port_trailing_dots_credentials_and_ports():
+    config = ConnectorSourceConfig(ats_provider="ashby", company_name="Company", board_identifier="company")
+
+    # 1. Input canonical URLs with empty port, trailing dots, multiple trailing dots, credentials, port 8443, non-HTTPS, or malformed URLs
+    invalid_inputs = [
+        "https://jobs.ashbyhq.com:",
+        "https://jobs.ashbyhq.com:/company/job-1",
+        "https://jobs.ashbyhq.com.",
+        "https://jobs.ashbyhq.com./company/job-1",
+        "https://jobs.ashbyhq.com..",
+        "https://jobs.ashbyhq.com../company/job-1",
+        "https://jobs.ashbyhq.com.:443/company/job-1",
+        "https://user:pass@jobs.ashbyhq.com/company/job-1",
+        "https://user@jobs.ashbyhq.com/company/job-1",
+        "https://jobs.ashbyhq.com:8443/company/job-1",
+        "https://jobs.ashbyhq.com:badport/company/job-1",
+        "http://jobs.ashbyhq.com/company/job-1",
+    ]
+    for bad_input in invalid_inputs:
+        connector = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"jobs": []})))
+        with pytest.raises(ConnectorValidationError):
+            connector.lookup_posting_by_canonical_url(config, bad_input)
+
+    # 2. Upstream provider jobUrl values with empty port, trailing dots, multiple trailing dots, credentials, port 8443, or malformed URLs
+    bad_provider_urls = [
+        "https://jobs.ashbyhq.com:/company/job-1",
+        "https://jobs.ashbyhq.com./company/job-1",
+        "https://jobs.ashbyhq.com../company/job-1",
+        "https://user:pass@jobs.ashbyhq.com/company/job-1",
+        "https://jobs.ashbyhq.com:8443/company/job-1",
+        "https://jobs.ashbyhq.com:notaport/company/job-1",
+    ]
+    for bad_provider_url in bad_provider_urls:
+        payload = {
+            "jobs": [
+                {
+                    "title": "Bad URL Job",
+                    "jobUrl": bad_provider_url,
+                    "isListed": True,
+                }
+            ]
+        }
+        connector = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload)))
+        with pytest.raises(ConnectorValidationError):
+            connector.lookup_posting_by_canonical_url(config, "https://jobs.ashbyhq.com/company/job-1")
+
+
+def test_ashby_lookup_rejects_whitespace_and_control_characters():
+    config = ConnectorSourceConfig(ats_provider="ashby", company_name="Company", board_identifier="company")
+
+    malformed_urls = [
+        "https://jobs.ashbyhq.com\n/company/job-1",
+        "https://jobs.ashbyhq.com\t/company/job-1",
+        "https://jobs.ashbyhq.com\r/company/job-1",
+        " https://jobs.ashbyhq.com/company/job-1",
+        "https://jobs.ashbyhq.com/company/job-1 ",
+    ]
+
+    for bad_url in malformed_urls:
+        connector = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"jobs": []})))
+        with pytest.raises(ConnectorValidationError):
+            connector.lookup_posting_by_canonical_url(config, bad_url)
+
+        provider_payload = {
+            "jobs": [
+                {
+                    "title": "Malformed Provider URL Job",
+                    "jobUrl": bad_url,
+                    "isListed": True,
+                }
+            ]
+        }
+        provider_connector = AshbyConnector(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, json=provider_payload))
+        )
+        with pytest.raises(ConnectorValidationError):
+            provider_connector.lookup_posting_by_canonical_url(
+                config,
+                "https://jobs.ashbyhq.com/company/job-1",
+            )
+
+
+def test_ashby_lookup_malformed_retry_404_and_no_redirects():
+    cfg = ConnectorSourceConfig(ats_provider="ashby", company_name="Company", board_identifier="company")
+    target = "https://jobs.ashbyhq.com/company/job-1"
+
+    conn_404 = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+    with pytest.raises(ConnectorHttpError) as exc_404:
+        conn_404.lookup_posting_by_canonical_url(cfg, target)
+    assert exc_404.value.status_code == 404
+
+    conn_malformed = AshbyConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"no_jobs": []})))
+    with pytest.raises(ConnectorValidationError):
+        conn_malformed.lookup_posting_by_canonical_url(cfg, target)
+
+    attempts = 0
+    sleeps = []
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.1"})
+        return httpx.Response(200, json={"jobs": [{"title": "Job 1", "jobUrl": target, "isListed": True}]})
+
+    conn_retry = AshbyConnector(transport=httpx.MockTransport(retry_handler), max_retries=2, sleep_func=lambda s: sleeps.append(s))
+    res = conn_retry.lookup_posting_by_canonical_url(cfg, target)
+    assert res is not None and res.title == "Job 1"
+    assert attempts == 2
+    assert len(sleeps) == 1
+
+    conn_redirect = AshbyConnector(
+        transport=httpx.MockTransport(lambda r: httpx.Response(302, headers={"Location": "https://evil.example.com/"}))
+    )
+    with pytest.raises(ConnectorHttpError) as exc_red:
+        conn_redirect.lookup_posting_by_canonical_url(cfg, target)
+    assert exc_red.value.status_code == 302
+
+
 def test_ashby_multiple_salary_components_consistent():
     payload = {
         "jobs": [

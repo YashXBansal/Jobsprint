@@ -8,6 +8,7 @@ from app.services.connectors.base import (
     ConnectorValidationError,
     ConnectorError,
     ConnectorSourceConfig,
+    RawJobPosting,
 )
 
 
@@ -58,6 +59,191 @@ def test_greenhouse_successful_retrieval():
 
     assert postings[1].external_job_id == "67890"
     assert postings[1].is_prospect is True
+
+
+def test_greenhouse_board_fetch_postings_follows_redirects():
+    requested_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if str(request.url) == "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://boards-api.greenhouse.io/v1/boards/acme-new/jobs?content=true"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jobs": [
+                    {
+                        "id": 12345,
+                        "title": "Backend Engineer",
+                        "absolute_url": "https://boards.greenhouse.io/acme-new/jobs/12345",
+                        "internal_job_id": 100,
+                    }
+                ]
+            },
+        )
+
+    connector = GreenhouseConnector(transport=httpx.MockTransport(handler))
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Acme", board_identifier="acme")
+    postings = connector.fetch_postings(config)
+
+    assert len(postings) == 1
+    assert postings[0].external_job_id == "12345"
+    assert len(requested_urls) == 2
+
+
+def test_greenhouse_fetch_posting_success():
+    payload = {
+        "id": 12345,
+        "title": "Staff Backend Engineer",
+        "absolute_url": "https://boards.greenhouse.io/acme/jobs/12345",
+        "location": {"name": "Remote"},
+        "content": "<p>Role details</p>",
+        "requisition_id": "REQ-123",
+        "internal_job_id": 888,
+    }
+    requested_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        assert str(request.url) == "https://boards-api.greenhouse.io/v1/boards/acme/jobs/12345"
+        assert "content" not in request.url.params
+        return httpx.Response(200, json=payload)
+
+    transport = httpx.MockTransport(handler)
+    connector = GreenhouseConnector(transport=transport)
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Acme", board_identifier="acme")
+
+    posting = connector.fetch_posting(config, "12345")
+    assert isinstance(posting, RawJobPosting)
+    assert posting.external_job_id == "12345"
+    assert posting.title == "Staff Backend Engineer"
+    assert posting.source_url == "https://boards.greenhouse.io/acme/jobs/12345"
+    assert posting.is_prospect is False
+    assert len(requested_urls) == 1
+
+
+def test_greenhouse_fetch_posting_id_mismatch():
+    payload = {
+        "id": 99999,
+        "title": "Different Posting",
+        "absolute_url": "https://boards.greenhouse.io/acme/jobs/99999",
+        "internal_job_id": 12345,
+    }
+    connector = GreenhouseConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload)))
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Acme", board_identifier="acme")
+
+    with pytest.raises(ConnectorValidationError) as exc_info:
+        connector.fetch_posting(config, "12345")
+    assert "mismatch" in str(exc_info.value).lower()
+
+
+def test_greenhouse_fetch_posting_404_and_malformed_payload():
+    def not_found_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": "Not found"})
+
+    connector_404 = GreenhouseConnector(transport=httpx.MockTransport(not_found_handler))
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Acme", board_identifier="acme")
+
+    with pytest.raises(ConnectorHttpError) as exc_404:
+        connector_404.fetch_posting(config, "99999")
+    assert exc_404.value.status_code == 404
+
+    connector_malformed = GreenhouseConnector(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"id": 12345}))
+    )
+    with pytest.raises(ConnectorValidationError):
+        connector_malformed.fetch_posting(config, "12345")
+
+
+def test_greenhouse_fetch_posting_retry_and_no_redirects():
+    attempts = 0
+    sleeps = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.1"})
+        if attempts == 2:
+            return httpx.Response(302, headers={"Location": "https://evil.example.com/phish"})
+        return httpx.Response(
+            200,
+            json={
+                "id": 12345,
+                "title": "Backend Engineer",
+                "absolute_url": "https://boards.greenhouse.io/acme/jobs/12345",
+                "internal_job_id": None,
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    connector = GreenhouseConnector(transport=transport, max_retries=2, sleep_func=lambda s: sleeps.append(s))
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Acme", board_identifier="acme")
+
+    with pytest.raises(ConnectorHttpError) as redirect_exc:
+        connector.fetch_posting(config, "12345")
+    assert redirect_exc.value.status_code == 302
+    assert attempts == 2
+    assert len(sleeps) == 1
+
+    retry_attempts = 0
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        if retry_attempts == 1:
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                "id": 12345,
+                "title": "Backend Engineer",
+                "absolute_url": "https://boards.greenhouse.io/acme/jobs/12345",
+                "internal_job_id": None,
+            },
+        )
+
+    connector_ok = GreenhouseConnector(transport=httpx.MockTransport(retry_handler), max_retries=2, sleep_func=lambda s: None)
+    posting = connector_ok.fetch_posting(config, "12345")
+    assert posting.external_job_id == "12345"
+    assert posting.is_prospect is True
+    assert retry_attempts == 2
+
+
+def test_greenhouse_fetch_board_metadata():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://boards-api.greenhouse.io/v1/boards/acme"
+        return httpx.Response(200, json={"id": 42, "name": "Acme Corporation"})
+
+    connector = GreenhouseConnector(transport=httpx.MockTransport(handler))
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Fallback", board_identifier="acme")
+    meta = connector.fetch_board_metadata(config)
+    assert meta["name"] == "Acme Corporation"
+    assert meta["raw_payload"]["id"] == 42
+
+    bad_connector = GreenhouseConnector(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"id": 42})))
+    with pytest.raises(ConnectorValidationError):
+        bad_connector.fetch_board_metadata(config)
+
+
+def test_greenhouse_fetch_board_metadata_no_redirects():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(302, headers={"Location": "https://evil.example.com/board"})
+
+    connector = GreenhouseConnector(transport=httpx.MockTransport(handler))
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Fallback", board_identifier="acme")
+
+    with pytest.raises(ConnectorHttpError) as exc_info:
+        connector.fetch_board_metadata(config)
+    assert exc_info.value.status_code == 302
+    assert calls == 1
 
 
 def test_greenhouse_empty_board():

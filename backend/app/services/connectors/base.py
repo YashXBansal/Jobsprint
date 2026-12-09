@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import List, Optional, Dict, Any, Callable
@@ -19,7 +19,7 @@ class ConnectorSourceConfig:
 
 @dataclass
 class RawJobPosting:
-    external_job_id: str
+    external_job_id: Optional[str]
     title: str
     source_url: str
     apply_url: Optional[str] = None
@@ -99,11 +99,20 @@ class BaseConnector(ABC):
         except Exception:
             return None
 
-    def _request(self, url: str, params: Optional[Dict[str, Any]] = None) -> Any:
+    def _request(
+        self,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+        follow_redirects: bool = True,
+    ) -> Any:
         headers = {"User-Agent": "JobSprint-DiscoveryEngine/1.0"}
         retries = 0
 
-        with httpx.Client(transport=self.transport, timeout=self.timeout, follow_redirects=True) as client:
+        with httpx.Client(
+            transport=self.transport,
+            timeout=self.timeout,
+            follow_redirects=follow_redirects,
+        ) as client:
             while True:
                 try:
                     response = client.get(url, params=params, headers=headers)
