@@ -7,6 +7,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 AtsProvider = Literal["greenhouse", "lever", "ashby"]
+EntryLevelClassification = Literal[
+    "likely_entry_level",
+    "not_entry_level",
+    "unknown",
+    "needs_review",
+]
 
 
 class JobIngestRequest(BaseModel):
@@ -100,3 +106,27 @@ class JobIngestResponse(BaseModel):
     job: JobSummary
     posting: JobSourcePostingSummary
     source: JobSourceSummary
+
+
+class PaginatedJobsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[JobSummary]
+    total: int
+    page: int
+    page_size: int
+    has_next: bool
+
+
+class JobPostingDetail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    posting: JobSourcePostingSummary
+    source: JobSourceSummary
+
+
+class JobDetailResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job: JobSummary
+    postings: list[JobPostingDetail]

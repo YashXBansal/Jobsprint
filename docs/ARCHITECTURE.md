@@ -1,9 +1,14 @@
 # JobSprint System Architecture
 
-**Architecture snapshot:** 9 December 2026
+**Architecture snapshot:** 10 December 2026
+
 **Recorded database migration head:** `0007`
+
 **Imported geographic reference rows:** 230,814 (252 countries + 3,865 Admin1 subdivisions + 226,697 populated places)
-**Latest verified pushed application commit:** `1f9e527`
+
+**Latest verified pushed application commit:** `9b555c4` (`9b555c4770729ba2850b80d1e1ef35c3b11c54f6` — `feat(ingestion): add transactional job ingestion service`)
+
+**Latest runtime verification (10 December 2026):** Phase 2.2.4 focused API tests 20 passed (2 warnings); full backend regression 566 passed (3 warnings); live OpenAPI inspection confirmed the three Jobs API routes. Real external ATS end-to-end verification remains pending (Phase 2.2.5).
 
 This document separates implemented components, database foundations, service-layer capabilities, runtime-verified HTTP routes, and planned workflows. It does not treat schema presence or DTO definitions as proof of an operational service/API.
 
@@ -28,7 +33,7 @@ FastAPI Backend
                                       +--> PostgreSQL (primary database)
                                       +--> Redis (cache/broker infrastructure)
 
-ATS service-layer path (partially implemented; not yet an HTTP workflow):
+ATS manual ingestion path (service layer complete; FastAPI routes implemented and verified by API tests and live OpenAPI inspection; real ATS end-to-end verification pending):
 
 Submitted supported ATS URL
         |
@@ -45,7 +50,7 @@ RawJobPosting
 JobNormalizer + EntryLevelClassifier (implemented)
         |
         v
-Job Ingestion Service + transactional persistence (Phase 2.2.3; not started)
+Job Ingestion Service + transactional persistence (Phase 2.2.3; complete)
         |
         v
 JobSource / Job / JobSourcePosting / posting location / remote eligibility
@@ -57,14 +62,14 @@ Docker Compose defines PostgreSQL, Redis, backend, and frontend services. Celery
 
 The current Phase 2 roadmap uses one consistent sequence:
 
-| Milestone | Scope | Status |
-|---|---|---|
-| **2.1** | ATS connector and discovery foundation: schema, provider adapters, normalization/classification, and geographic reference-data foundation | Complete |
-| **2.2.1** | ATS URL resolver and request/response schemas | Complete |
-| **2.2.2** | Targeted retrieval for Greenhouse, Lever, and Ashby | Complete |
-| **2.2.3** | Job ingestion service and transactional persistence | Next; not started |
-| **2.2.4** | Authenticated Jobs API | Pending |
-| **2.2.5** | End-to-end integration and regression | Pending |
+| Milestone | Scope                                                                                                                                     | Status                                    |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| **2.1**   | ATS connector and discovery foundation: schema, provider adapters, normalization/classification, and geographic reference-data foundation | Complete                                  |
+| **2.2.1** | ATS URL resolver and request/response schemas                                                                                             | Complete                                  |
+| **2.2.2** | Targeted retrieval for Greenhouse, Lever, and Ashby                                                                                       | Complete                                  |
+| **2.2.3** | Job ingestion service and transactional persistence                                                                                       | Complete                                  |
+| **2.2.4** | Authenticated Jobs API                                                                                                                    | Implemented and verified                  |
+| **2.2.5** | End-to-end integration and regression                                                                                                     | Pending                                   |
 
 Older working notes split the foundation across separate labels for schema, connectors, normalization, and GeoNames. This architecture consolidates those completed capabilities under Phase 2.1. The 2.2.1–2.2.5 numbering is the active manual ATS URL-ingestion sequence.
 
@@ -83,7 +88,7 @@ Older working notes split the foundation across separate labels for schema, conn
 - SQLAlchemy 2.0 ORM and Alembic migrations.
 - Versioned routes are mounted under `/api/v1`; the health route is registered at `/health`.
 - Database sessions use `app.core.database.SessionLocal`; request dependencies yield and close sessions.
-- The latest evidenced live OpenAPI inspection is dated **7 December 2026**. It listed authentication and profile/resume routes only; no `/jobs*` or discovery routes were registered. The 9 December resolver/connector checkpoint did not add API route files or register job routes. Recheck OpenAPI when the Jobs API is implemented.
+- The earlier live OpenAPI inspection, dated **7 December 2026** (historical), listed authentication and profile/resume routes only. Phase 2.2.4 adds `backend/app/api/v1/jobs.py` (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registers it in `backend/app/api/v1/router.py`. These three routes were confirmed in the running application's `/api/v1/openapi.json` on **10 December 2026**; real external ATS end-to-end verification remains pending in Phase 2.2.5.
 
 ### Storage — `StorageService`
 
@@ -147,15 +152,15 @@ PostgreSQL is the application database. SQLite is used by the backend test fixtu
 
 ### Migration history
 
-| Revision | Purpose |
-|---|---|
-| `0001` | Initial Phase 1 schema: users, candidate profiles, education, skills, projects, certifications, resumes, resume versions, and audit logs. |
-| `0002` | Adds project dates and certification details. |
-| `0003` | Adds job sources, jobs, source postings, job skills, and discovery runs. |
-| `0004` | Adds non-negative constraints for job experience and salary values. |
-| `0005` | Adds source API region, requisition/snapshot metadata, leases/outbox, geographic places, posting locations, remote eligibility, regions/memberships, and candidate location preferences. |
-| `0006` | Adds geographic identity keys, curation/provenance and posting-location resolution metadata. |
-| `0007` | Adds geographic population and GeoNames alternate-name provenance/flags with language-aware uniqueness. |
+| Revision | Purpose                                                                                                                                                                                  |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0001`   | Initial Phase 1 schema: users, candidate profiles, education, skills, projects, certifications, resumes, resume versions, and audit logs.                                                |
+| `0002`   | Adds project dates and certification details.                                                                                                                                            |
+| `0003`   | Adds job sources, jobs, source postings, job skills, and discovery runs.                                                                                                                 |
+| `0004`   | Adds non-negative constraints for job experience and salary values.                                                                                                                      |
+| `0005`   | Adds source API region, requisition/snapshot metadata, leases/outbox, geographic places, posting locations, remote eligibility, regions/memberships, and candidate location preferences. |
+| `0006`   | Adds geographic identity keys, curation/provenance and posting-location resolution metadata.                                                                                             |
+| `0007`   | Adds geographic population and GeoNames alternate-name provenance/flags with language-aware uniqueness.                                                                                  |
 
 The recorded migration head is `0007`. The Phase 2.2.1 and 2.2.2 work did not add a migration.
 
@@ -205,7 +210,7 @@ For Ashby, `external_job_id` may be `NULL`, so canonical URL is the usable posti
 
 The existing GeoNames importers demonstrate caller-owned transactions: the caller uses `with session.begin():`, while importer functions flush and do not commit or roll back.
 
-**Planned Phase 2.2.3 transaction boundary (not yet implemented):** resolve and fetch from the ATS before opening the database write transaction; then persist the source, job, posting, and related location/remote-eligibility rows atomically. Any failure must roll back the complete write. The HTTP request must not hold a database write transaction open while waiting on an external ATS.
+**Phase 2.2.3 transaction boundary (implemented in `JobIngestionService`):** resolves and fetches from the ATS before opening the database write transaction (`with session.begin():`); then persists the source, job, posting, and related location/remote-eligibility rows atomically. Any failure rolls back the complete write. The HTTP route delegates to `JobIngestionService` without holding a database write transaction open during external ATS network requests.
 
 ## 5. Geographic Entities and Identity
 
@@ -220,13 +225,13 @@ The existing GeoNames importers demonstrate caller-owned transactions: the calle
 
 ### Canonical identity and hierarchy rules
 
-| Entity | Identity key | Rule |
-|---|---|---|
-| Country | `country:<ISO_ALPHA2>` | Example: `country:IN`. |
-| Admin1 without verified ISO crosswalk | `geoname:<geonames_id>` | `subdivision_code` remains `NULL`. |
+| Entity                                                     | Identity key            | Rule                                           |
+| ---------------------------------------------------------- | ----------------------- | ---------------------------------------------- |
+| Country                                                    | `country:<ISO_ALPHA2>`  | Example: `country:IN`.                         |
+| Admin1 without verified ISO crosswalk                      | `geoname:<geonames_id>` | `subdivision_code` remains `NULL`.             |
 | Subdivision with independently verified ISO 3166-2 mapping | `iso3166-2:<FULL_CODE>` | Only after authoritative crosswalk validation. |
-| GeoNames city/district | `geoname:<geonames_id>` | External GeoNames identity. |
-| Legacy row with no canonical external identity | `legacy:place:<uuid>` | Backfill-only identity. |
+| GeoNames city/district                                     | `geoname:<geonames_id>` | External GeoNames identity.                    |
+| Legacy row with no canonical external identity             | `legacy:place:<uuid>`   | Backfill-only identity.                        |
 
 Country rows have no parent. Admin1 subdivisions point to a country. Imported cities point to an Admin1 subdivision where a valid parent was resolved, otherwise to the country. Districts require verified, country-specific Admin2 hierarchy semantics. Raw GeoNames Admin1 codes are not ISO 3166-2 codes; no automatic FIPS/GeoNames-to-ISO substitution is allowed.
 
@@ -235,22 +240,23 @@ Country rows have no parent. Admin1 subdivisions point to a country. Imported ci
 ### Imported snapshot
 
 Snapshot ID: `geonames-reference-2026-12-07`
+
 Manifest: `backend/data/geonames/manifest.json`
 
-| Dataset file | Bytes | SHA-256 |
-|---|---:|---|
-| `countryInfo.txt` | 32,112 | `79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04` |
-| `admin1CodesASCII.txt` | 151,571 | `2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3` |
-| `cities500.zip` | 13,952,501 | `16f8d6af2fc976d7a3f0de3deeb0864d2d26c0a3cfe7ab4349d1230c32981965` |
+| Dataset file           |      Bytes | SHA-256                                                            |
+| ---------------------- | ---------: | ------------------------------------------------------------------ |
+| `countryInfo.txt`      |     32,112 | `79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04` |
+| `admin1CodesASCII.txt` |    151,571 | `2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3` |
+| `cities500.zip`        | 13,952,501 | `16f8d6af2fc976d7a3f0de3deeb0864d2d26c0a3cfe7ab4349d1230c32981965` |
 
 Verified imported totals:
 
-| Place type | Rows |
-|---|---:|
-| Country | 252 |
-| Admin1 subdivision | 3,865 |
-| City/locality | 226,697 |
-| **Total** | **230,814** |
+| Place type         |        Rows |
+| ------------------ | ----------: |
+| Country            |         252 |
+| Admin1 subdivision |       3,865 |
+| City/locality      |     226,697 |
+| **Total**          | **230,814** |
 
 The city/locality import produced 356 country-parent rows and 226,341 Admin1-parent rows. It recorded zero invalid city-parent relationships, missing city GeoNames IDs, missing coordinates, or duplicate GeoNames IDs. No ISO 3166-2 codes were assigned to imported Admin1 rows.
 
@@ -305,31 +311,46 @@ Physical location and remote eligibility remain distinct:
 - Connector tests mock HTTP responses and do not require live ATS availability.
 - GeoNames tests use controlled fixtures/synthetic datasets and do not require production database writes.
 
-Latest recorded verification for the current URL-resolution/targeted-retrieval checkpoint:
+Historical verification for the Phase 2.2.2 URL-resolution/targeted-retrieval checkpoint (superseded by the 10 December 2026 results below):
 
-| Test scope | Result |
-|---|---:|
-| URL resolver module | 59 passed |
-| Focused ATS connector + URL resolver selection | 133 passed |
-| Full backend suite | 526 passed, 3 warnings |
-| Recorded migration head | `0007` |
+| Test scope                                     |                 Result |
+| ---------------------------------------------- | ---------------------: |
+| URL resolver module                            |              59 passed |
+| Focused ATS connector + URL resolver selection |             133 passed |
+| Full backend suite                             | 526 passed, 3 warnings |
+| Recorded migration head                        |                 `0007` |
 
 The full suite completed and printed its final passing summary. Warnings were present but did not fail the run.
 
+Current verification (10 December 2026):
+
+| Verification                              | Result                                                                                    |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Phase 2.2.4 focused Jobs API tests        | 20 passed, 0 failed, 2 warnings                                                           |
+| Full backend regression                   | 566 passed, 0 failed, 3 warnings                                                          |
+| Docker                                    | Backend image rebuilt and backend container started successfully                          |
+| Live OpenAPI route inspection             | `POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, and `GET /api/v1/jobs/{job_id}` confirmed |
+| Real external ATS end-to-end verification | Pending (Phase 2.2.5)                                                                     |
+
+The manual-ingestion endpoint tests use a stub ingestion service. `JobIngestionService` itself passed its Phase 2.2.3 tests and the full backend suite passed, but a complete real ATS-to-HTTP-to-database workflow has not been exercised and remains Phase 2.2.5 scope.
+
 ## 10. Current Implementation Checkpoints
 
-| Commit | Change | State |
-|---|---|---|
-| `0ee565d` | `feat(geonames): add read-only Admin2 district audit` | Pushed to `origin/main` |
-| `1f9e527` | `feat(ingestion): add ATS-targeted job URL retrieval` | Pushed to `origin/main` |
+| Commit    | Change                                                     | State                   |
+| --------- | ---------------------------------------------------------- | ----------------------- |
+| `0ee565d` | `feat(geonames): add read-only Admin2 district audit`      | Pushed to `origin/main` |
+| `1f9e527` | `feat(ingestion): add ATS-targeted job URL retrieval`      | Pushed to `origin/main` |
+| `9b555c4` | `feat(ingestion): add transactional job ingestion service` | Pushed to `origin/main` |
 
 Commit `1f9e527` includes the URL resolver, job-ingestion request/response schemas, targeted ATS retrieval changes, and focused tests. It does not include the ingestion persistence service or Jobs API.
 
+Commit `9b555c4` is the latest pushed application commit and contains the transactional job ingestion service. This document does not record a pushed commit for the Phase 2.2.4 Jobs API; its verification results are recorded in Section 9.
+
 ## 11. Next Architectural Steps
 
-1. **2.2.3 — Job ingestion service and transactional persistence:** connect resolver, targeted connectors, normalizer, classifier, source/job/posting models, posting locations, and remote eligibility under one atomic write boundary.
-2. **2.2.4 — Authenticated Jobs API:** add routes only after service contracts and failure semantics are stable; verify the registered OpenAPI schema.
-3. **2.2.5 — End-to-end integration and regression:** exercise URL submission through persistence and API response, including duplicate/concurrency/error/rollback cases.
+1. **2.2.3 — Job ingestion service and transactional persistence (complete):** connects resolver, targeted connectors, normalizer, classifier, source/job/posting models, posting locations, and remote eligibility under one atomic write boundary (`JobIngestionService`).
+2. **2.2.4 — Authenticated Jobs API (implemented and verified):** exposes `POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, and `GET /api/v1/jobs/{job_id}` behind `get_current_user` and maps service exceptions to safe HTTP status codes. Verified on 10 December 2026 through 20 focused API tests, the 566-test backend regression, and live OpenAPI route inspection.
+3. **2.2.5 — End-to-end integration and regression (pending):** exercise real external ATS URL submission through the live HTTP endpoint to persistence and API response, including duplicate/concurrency/error/rollback cases and additional integration scenarios.
 4. Complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification.
 5. Keep Admin2 import blocked until country-specific hierarchy mappings and identity gates receive explicit authorization.
 6. Implement broader location tokenization/resolution and ambiguity/confidence handling.
