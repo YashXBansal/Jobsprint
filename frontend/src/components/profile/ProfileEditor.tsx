@@ -29,10 +29,6 @@ export function ProfileEditor({
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  React.useEffect(() => {
-    setForm(profile);
-  }, [profile]);
-
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -67,6 +63,7 @@ export function ProfileEditor({
           mark_onboarding_complete: isOnboarding ? true : undefined,
         }),
       });
+      setForm(updated);
       onUpdated(updated);
       setStatusMsg("Verified candidate profile saved to PostgreSQL.");
     } catch (err: unknown) {

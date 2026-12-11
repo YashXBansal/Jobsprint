@@ -10,6 +10,7 @@ import { ProfileEditor } from "@/components/profile/ProfileEditor";
 
 export default function OnboardingPage() {
   const [profile, setProfile] = useState<CandidateProfile | null>(null);
+  const [editorRevision, setEditorRevision] = useState(0);
   const { refreshUser } = useAuth();
   const router = useRouter();
 
@@ -30,7 +31,7 @@ export default function OnboardingPage() {
       <div className="max-w-4xl mx-auto space-y-6">
         <div>
           <span className="text-xs font-medium uppercase tracking-wider text-ocean-400">
-            Step 1 of 1 • Candidate Truth Setup
+            Step 1 of 1 — Candidate Truth Setup
           </span>
           <h1 className="text-2xl font-semibold text-slate-100 mt-1">
             Upload &amp; Verify Your Master Resume
@@ -43,11 +44,15 @@ export default function OnboardingPage() {
         </div>
 
         <ResumeUploadZone
-          onSuccess={(_, updatedProfile) => setProfile(updatedProfile)}
+          onSuccess={(_, updatedProfile) => {
+            setProfile(updatedProfile);
+            setEditorRevision((prev) => prev + 1);
+          }}
         />
 
         {profile && (
           <ProfileEditor
+            key={`${profile.id}-${editorRevision}`}
             profile={profile}
             onUpdated={handleComplete}
             isOnboarding

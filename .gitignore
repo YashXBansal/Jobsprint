@@ -12,6 +12,8 @@ node_modules/
 .next/
 out/
 npm-debug.log*
+*.tsbuildinfo
+frontend/next-env.d.ts
 
 # Environment & Local Storage
 .env
@@ -39,3 +41,4 @@ Thumbs.db
 # Codebase files for LLMs
 /codebase_for_claude.txt
 /codebase_for_gemini.txt
+/frontend_for_claude.txt

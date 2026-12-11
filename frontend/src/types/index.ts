@@ -116,3 +116,93 @@ export interface Resume {
   updated_at: string;
   versions: ResumeVersion[];
 }
+
+export type AtsProvider = "greenhouse" | "lever" | "ashby";
+
+export type EntryLevelClassification =
+  | "likely_entry_level"
+  | "not_entry_level"
+  | "unknown"
+  | "needs_review";
+
+export interface JobIngestRequest {
+  url: string;
+  company_name?: string;
+}
+
+export interface JobSummary {
+  id: string;
+  title: string;
+  normalized_title: string;
+  company_name: string;
+  description_html: string | null;
+  description_text: string | null;
+  location_raw: string | null;
+  location_normalized: string | null;
+  entry_level_classification: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JobSourcePostingSummary {
+  id: string;
+  job_id: string;
+  source_id: string;
+  external_job_id: string | null;
+  requisition_id: string | null;
+  source_url: string;
+  apply_url: string | null;
+  canonical_url: string;
+  published_at: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  last_verified_at: string | null;
+  closed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JobSourceSummary {
+  id: string;
+  company_name: string;
+  ats_provider: AtsProvider;
+  board_identifier: string | null;
+  api_region: string;
+  careers_url: string | null;
+  is_active: boolean;
+  failure_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JobIngestResponse {
+  created: boolean;
+  job: JobSummary;
+  posting: JobSourcePostingSummary;
+  source: JobSourceSummary;
+}
+
+export interface JobListParams {
+  page?: number;
+  page_size?: number;
+  entry_level_classification?: EntryLevelClassification;
+  ats_provider?: AtsProvider;
+}
+
+export interface PaginatedJobsResponse {
+  items: JobSummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_next: boolean;
+}
+
+export interface JobPostingDetail {
+  posting: JobSourcePostingSummary;
+  source: JobSourceSummary;
+}
+
+export interface JobDetailResponse {
+  job: JobSummary;
+  postings: JobPostingDetail[];
+}

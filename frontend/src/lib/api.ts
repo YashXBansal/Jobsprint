@@ -15,6 +15,68 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+function formatErrorDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") {
+    const trimmed = detail.trim();
+    return trimmed || fallback;
+  }
+
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === "string") {
+          return item.trim();
+        }
+        if (item && typeof item === "object") {
+          const record = item as Record<string, unknown>;
+          const msg = typeof record.msg === "string" ? record.msg.trim() : "";
+          const loc = Array.isArray(record.loc)
+            ? record.loc
+                .filter(
+                  (part): part is string | number =>
+                    typeof part === "string" || typeof part === "number",
+                )
+                .map(String)
+                .filter((part) => part !== "body")
+                .join(".")
+            : "";
+          if (msg && loc) {
+            return `${loc}: ${msg}`;
+          }
+          if (msg) {
+            return msg;
+          }
+          try {
+            return JSON.stringify(item);
+          } catch {
+            return "";
+          }
+        }
+        return "";
+      })
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join("; ") : fallback;
+  }
+
+  if (detail && typeof detail === "object") {
+    const record = detail as Record<string, unknown>;
+    if (typeof record.message === "string" && record.message.trim()) {
+      return record.message.trim();
+    }
+    if (typeof record.detail === "string" && record.detail.trim()) {
+      return record.detail.trim();
+    }
+    try {
+      const serialized = JSON.stringify(detail);
+      return serialized && serialized !== "{}" ? serialized : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  return fallback;
+}
+
 export async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
@@ -35,10 +97,16 @@ export async function apiFetch<T>(
   });
 
   if (!response.ok) {
-    let message = `Request failed (${response.status})`;
+    const fallbackMessage = `Request failed (${response.status})`;
+    let message = fallbackMessage;
     try {
       const errData = await response.json();
-      message = errData.detail || message;
+      if (errData && typeof errData === "object" && "detail" in errData) {
+        message = formatErrorDetail(
+          (errData as { detail?: unknown }).detail,
+          fallbackMessage,
+        );
+      }
     } catch {
       // ignore json parse errors
     }

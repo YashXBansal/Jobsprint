@@ -8,6 +8,7 @@ import { ProfileEditor } from "@/components/profile/ProfileEditor";
 
 export default function ProfilePage() {
   const [profile, setProfile] = useState<CandidateProfile | null>(null);
+  const [editorRevision, setEditorRevision] = useState(0);
 
   useEffect(() => {
     apiFetch<CandidateProfile>("/profile")
@@ -36,9 +37,16 @@ export default function ProfilePage() {
       </div>
 
       <ResumeUploadZone
-        onSuccess={(_, updatedProfile) => setProfile(updatedProfile)}
+        onSuccess={(_, updatedProfile) => {
+          setProfile(updatedProfile);
+          setEditorRevision((prev) => prev + 1);
+        }}
       />
-      <ProfileEditor profile={profile} onUpdated={setProfile} />
+      <ProfileEditor
+        key={`${profile.id}-${editorRevision}`}
+        profile={profile}
+        onUpdated={setProfile}
+      />
     </div>
   );
 }
