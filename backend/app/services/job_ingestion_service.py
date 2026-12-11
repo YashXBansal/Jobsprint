@@ -40,7 +40,7 @@ from app.services.entry_level_classifier import EntryLevelClassifier
 from app.services.job_normalizer import JobNormalizer
 from app.services.job_url_resolver import ResolvedJobUrl, resolve_job_url
 
-
+MAX_CONCURRENCY_RETRIES = 2
 CONTENT_HASH_VERSION = "v1"
 NORMALIZED_SNAPSHOT_VERSION = "v1"
 DEFAULT_API_REGION = "global"
@@ -349,6 +349,32 @@ def _extract_verified_company_name(
     return None
 
 
+def _is_source_identity_unique_race(exc: IntegrityError) -> bool:
+    orig = getattr(exc, "orig", None)
+    diag = getattr(orig, "diag", None)
+
+    for candidate in (orig, diag):
+        constraint_name = getattr(candidate, "constraint_name", None)
+        if (
+            isinstance(constraint_name, str)
+            and constraint_name.strip().lower() == "uq_job_source_provider_region_board"
+        ):
+            return True
+
+    raw_message = " ".join(
+        str(part) for part in (orig, exc) if part is not None
+    ).lower()
+    if "uq_job_source_provider_region_board" in raw_message:
+        return True
+
+    if "unique constraint failed:" in raw_message and (
+        "job_sources.ats_provider, job_sources.api_region, job_sources.board_identifier" in raw_message
+    ):
+        return True
+
+    return False
+
+
 def _is_posting_identity_unique_race(exc: IntegrityError) -> bool:
     orig = getattr(exc, "orig", None)
     diag = getattr(orig, "diag", None)
@@ -378,6 +404,10 @@ def _is_posting_identity_unique_race(exc: IntegrityError) -> bool:
         return True
 
     return False
+
+
+def _is_recognized_identity_unique_race(exc: IntegrityError) -> bool:
+    return _is_source_identity_unique_race(exc) or _is_posting_identity_unique_race(exc)
 
 
 class JobIngestionService:
@@ -810,54 +840,58 @@ class JobIngestionService:
             raise PostingNormalizationError(f"Failed to classify posting: {exc}") from exc
 
     def _persist_atomically(self, prepared: _PreparedIngestion) -> JobIngestResponse:
-        session = self._session_factory()
-        try:
-            with session.begin():
-                source = self._get_or_create_source(session, prepared)
-                posting, created = self._upsert_posting_and_job(session, source, prepared)
-                self._sync_locations(session, posting, prepared)
-                self._sync_remote_eligibility(session, posting, prepared)
+        for attempt in range(MAX_CONCURRENCY_RETRIES + 1):
+            session = self._session_factory()
+            try:
+                with session.begin():
+                    source = self._get_or_create_source(session, prepared)
+                    posting, created = self._upsert_posting_and_job(session, source, prepared)
+                    self._sync_locations(session, posting, prepared)
+                    self._sync_remote_eligibility(session, posting, prepared)
 
-                session.flush()
-                job = posting.job
-                if job is None:
-                    job = session.get(Job, posting.job_id)
+                    session.flush()
+                    job = posting.job
+                    if job is None:
+                        job = session.get(Job, posting.job_id)
 
-                response = self._build_response(
-                    source=source,
-                    job=job,
-                    posting=posting,
-                    created=created,
-                )
-            return response
-        except JobIngestionError:
-            if session.in_transaction():
-                session.rollback()
-            raise
-        except IntegrityError as exc:
-            if session.in_transaction():
-                session.rollback()
-            if _is_posting_identity_unique_race(exc):
-                raise PostingIdentityConflictError(
-                    f"Posting identity uniqueness conflict during ingestion: {exc}"
+                    response = self._build_response(
+                        source=source,
+                        job=job,
+                        posting=posting,
+                        created=created,
+                    )
+                return response
+            except JobIngestionError:
+                if session.in_transaction():
+                    session.rollback()
+                raise
+            except IntegrityError as exc:
+                if session.in_transaction():
+                    session.rollback()
+                if _is_recognized_identity_unique_race(exc):
+                    if attempt < MAX_CONCURRENCY_RETRIES:
+                        continue
+                    raise PostingIdentityConflictError(
+                        f"Identity uniqueness conflict persisted after retries: {exc}"
+                    ) from exc
+                raise IngestionPersistenceError(
+                    f"Database integrity error during ingestion: {exc}"
                 ) from exc
-            raise IngestionPersistenceError(
-                f"Database integrity error during ingestion: {exc}"
-            ) from exc
-        except SQLAlchemyError as exc:
-            if session.in_transaction():
-                session.rollback()
-            raise IngestionPersistenceError(
-                f"Database persistence error during ingestion: {exc}"
-            ) from exc
-        except Exception as exc:
-            if session.in_transaction():
-                session.rollback()
-            raise IngestionPersistenceError(
-                f"Unexpected persistence error during ingestion: {exc}"
-            ) from exc
-        finally:
-            session.close()
+            except SQLAlchemyError as exc:
+                if session.in_transaction():
+                    session.rollback()
+                raise IngestionPersistenceError(
+                    f"Database persistence error during ingestion: {exc}"
+                ) from exc
+            except Exception as exc:
+                if session.in_transaction():
+                    session.rollback()
+                raise IngestionPersistenceError(
+                    f"Unexpected persistence error during ingestion: {exc}"
+                ) from exc
+            finally:
+                session.close()
+        raise IngestionPersistenceError("Exhausted concurrency retry attempts.")
 
     def _get_or_create_source(
         self,

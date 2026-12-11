@@ -1,7 +1,8 @@
-
+import os
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.main import app
@@ -64,3 +65,85 @@ def client(db_session, tmp_path):
         yield c
 
     app.dependency_overrides.clear()
+
+
+ALLOWED_SYNC_POSTGRES_DRIVERS = {
+    "postgresql",
+    "postgresql+psycopg",
+    "postgresql+psycopg2",
+    "postgresql+pg8000",
+}
+
+
+def _normalized_pg_identity(url_obj) -> tuple[str, int, str]:
+    host = (url_obj.host or "localhost").strip().lower()
+    port = int(url_obj.port or 5432)
+    database = (url_obj.database or "").strip()
+    return (host, port, database)
+
+
+@pytest.fixture(scope="function")
+def pg_test_session_factory():
+    raw_url = os.getenv("JOBSPRINT_TEST_DATABASE_URL", "").strip()
+    if not raw_url:
+        pytest.skip(
+            "PostgreSQL integration testing requires JOBSPRINT_TEST_DATABASE_URL."
+        )
+
+    try:
+        parsed_test_url = make_url(raw_url)
+    except Exception as exc:
+        pytest.fail(f"Invalid JOBSPRINT_TEST_DATABASE_URL: {exc}")
+
+    drivername = (parsed_test_url.drivername or "").strip().lower()
+    if drivername not in ALLOWED_SYNC_POSTGRES_DRIVERS:
+        pytest.fail(
+            "JOBSPRINT_TEST_DATABASE_URL must use a synchronous PostgreSQL driver "
+            f"({', '.join(sorted(ALLOWED_SYNC_POSTGRES_DRIVERS))}); got {parsed_test_url.drivername!r}."
+        )
+
+    test_db_name = (parsed_test_url.database or "").strip()
+    if test_db_name != "jobsprint_test":
+        pytest.fail(
+            "JOBSPRINT_TEST_DATABASE_URL must target the exact database 'jobsprint_test' "
+            f"(got {test_db_name!r})."
+        )
+
+    app_db_raw = getattr(settings, "DATABASE_URL", None)
+    if app_db_raw is not None and str(app_db_raw).strip():
+        try:
+            parsed_app_url = make_url(str(app_db_raw).strip())
+        except Exception as exc:
+            pytest.fail(
+                f"Failed to parse application settings.DATABASE_URL for safety check: {exc}"
+            )
+
+        if (parsed_app_url.drivername or "").lower().startswith("postgresql"):
+            if _normalized_pg_identity(parsed_test_url) == _normalized_pg_identity(parsed_app_url):
+                pytest.fail(
+                    "JOBSPRINT_TEST_DATABASE_URL must not target the same PostgreSQL "
+                    "(host, port, database) as settings.DATABASE_URL."
+                )
+
+    pg_engine = create_engine(parsed_test_url, pool_pre_ping=True)
+    try:
+        Base.metadata.drop_all(bind=pg_engine)
+        Base.metadata.create_all(bind=pg_engine)
+    except Exception:
+        pg_engine.dispose()
+        raise
+
+    pg_session_local = sessionmaker(
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+        bind=pg_engine,
+        future=True,
+    )
+    try:
+        yield pg_session_local
+    finally:
+        try:
+            Base.metadata.drop_all(bind=pg_engine)
+        finally:
+            pg_engine.dispose()
