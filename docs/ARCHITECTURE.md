@@ -6,9 +6,9 @@
 
 **Imported geographic reference rows:** 230,814 (252 countries + 3,865 Admin1 subdivisions + 226,697 populated places)
 
-**Latest verified pushed application commit:** `9b555c4` (`9b555c4770729ba2850b80d1e1ef35c3b11c54f6` — `feat(ingestion): add transactional job ingestion service`)
+**Latest verified pushed application commit:** `6d1bace` (Phase 2.2.5 completion)
 
-**Latest runtime verification (10 December 2026):** Phase 2.2.4 focused API tests 20 passed (2 warnings); full backend regression 566 passed (3 warnings); live OpenAPI inspection confirmed the three Jobs API routes. Real external ATS end-to-end verification remains pending (Phase 2.2.5).
+**Latest verification:** full backend regression 575 passed, 0 failed, 3 warnings; PostgreSQL concurrency and bounded-retry tests passed; deterministic end-to-end tests use `httpx.MockTransport` and do not contact a real external ATS. Live external ATS smoke testing remains pending. The 10 December 2026 verification of the Phase 2.2.4 routes is recorded in Section 9.
 
 This document separates implemented components, database foundations, service-layer capabilities, runtime-verified HTTP routes, and planned workflows. It does not treat schema presence or DTO definitions as proof of an operational service/API.
 
@@ -33,7 +33,7 @@ FastAPI Backend
                                       +--> PostgreSQL (primary database)
                                       +--> Redis (cache/broker infrastructure)
 
-ATS manual ingestion path (service layer complete; FastAPI routes implemented and verified by API tests and live OpenAPI inspection; real ATS end-to-end verification pending):
+ATS manual ingestion path (service layer and FastAPI routes complete; verified by API tests, live OpenAPI inspection, deterministic end-to-end tests with mocked ATS transport, and PostgreSQL concurrency tests; live external ATS smoke testing pending):
 
 Submitted supported ATS URL
         |
@@ -62,14 +62,14 @@ Docker Compose defines PostgreSQL, Redis, backend, and frontend services. Celery
 
 The current Phase 2 roadmap uses one consistent sequence:
 
-| Milestone | Scope                                                                                                                                     | Status                                    |
-| --------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| **2.1**   | ATS connector and discovery foundation: schema, provider adapters, normalization/classification, and geographic reference-data foundation | Complete                                  |
-| **2.2.1** | ATS URL resolver and request/response schemas                                                                                             | Complete                                  |
-| **2.2.2** | Targeted retrieval for Greenhouse, Lever, and Ashby                                                                                       | Complete                                  |
-| **2.2.3** | Job ingestion service and transactional persistence                                                                                       | Complete                                  |
-| **2.2.4** | Authenticated Jobs API                                                                                                                    | Implemented and verified                  |
-| **2.2.5** | End-to-end integration and regression                                                                                                     | Pending                                   |
+| Milestone | Scope                                                                                                                                     | Status                   |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| **2.1**   | ATS connector and discovery foundation: schema, provider adapters, normalization/classification, and geographic reference-data foundation | Complete                 |
+| **2.2.1** | ATS URL resolver and request/response schemas                                                                                             | Complete                 |
+| **2.2.2** | Targeted retrieval for Greenhouse, Lever, and Ashby                                                                                       | Complete                 |
+| **2.2.3** | Job ingestion service and transactional persistence                                                                                       | Complete                 |
+| **2.2.4** | Authenticated Jobs API                                                                                                                    | Implemented and verified |
+| **2.2.5** | End-to-end integration and regression                                                                                                     | Complete                 |
 
 Older working notes split the foundation across separate labels for schema, connectors, normalization, and GeoNames. This architecture consolidates those completed capabilities under Phase 2.1. The 2.2.1–2.2.5 numbering is the active manual ATS URL-ingestion sequence.
 
@@ -88,7 +88,7 @@ Older working notes split the foundation across separate labels for schema, conn
 - SQLAlchemy 2.0 ORM and Alembic migrations.
 - Versioned routes are mounted under `/api/v1`; the health route is registered at `/health`.
 - Database sessions use `app.core.database.SessionLocal`; request dependencies yield and close sessions.
-- The earlier live OpenAPI inspection, dated **7 December 2026** (historical), listed authentication and profile/resume routes only. Phase 2.2.4 adds `backend/app/api/v1/jobs.py` (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registers it in `backend/app/api/v1/router.py`. These three routes were confirmed in the running application's `/api/v1/openapi.json` on **10 December 2026**; real external ATS end-to-end verification remains pending in Phase 2.2.5.
+- The earlier live OpenAPI inspection, dated **7 December 2026** (historical), listed authentication and profile/resume routes only. Phase 2.2.4 adds `backend/app/api/v1/jobs.py` (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registers it in `backend/app/api/v1/router.py`. These three routes were confirmed in the running application's `/api/v1/openapi.json` on **10 December 2026**; live external ATS smoke testing remains pending.
 
 ### Storage — `StorageService`
 
@@ -212,6 +212,8 @@ The existing GeoNames importers demonstrate caller-owned transactions: the calle
 
 **Phase 2.2.3 transaction boundary (implemented in `JobIngestionService`):** resolves and fetches from the ATS before opening the database write transaction (`with session.begin():`); then persists the source, job, posting, and related location/remote-eligibility rows atomically. Any failure rolls back the complete write. The HTTP route delegates to `JobIngestionService` without holding a database write transaction open during external ATS network requests.
 
+**Bounded identity-uniqueness retry (Phase 2.2.5):** `JobIngestionService` wraps the atomic write in a bounded retry loop (`MAX_CONCURRENCY_RETRIES = 2`, i.e. up to three attempts). Each attempt uses a new session and its own `with session.begin():` transaction. An attempt is retried only when its `IntegrityError` is recognized as a source-identity uniqueness race (`uq_job_source_provider_region_board`) or a posting-identity uniqueness race (`uq_posting_source_external_id` or `uq_posting_source_canonical_url`). Other integrity errors, other database errors, and domain errors are not retried. If a recognized race persists after the retries, `PostingIdentityConflictError` is raised.
+
 ## 5. Geographic Entities and Identity
 
 ### Geographic entities
@@ -279,6 +281,7 @@ The data model separates a job-level record from source-specific posting evidenc
 - Match an existing posting using source plus external ID when the ID exists, and source plus resolver-provided canonical URL.
 - If those identity paths resolve to different existing posting records, fail safely; do not merge them.
 - Use the database unique constraints as the final defense against concurrent duplicate writes.
+- Retry a recognized source- or posting-identity uniqueness race a bounded number of times (Section 4); if it persists, fail with `PostingIdentityConflictError`.
 - Preserve first-seen time and refresh last-seen/verification time on a repeated observation.
 - Keep normalized snapshots and raw provider payloads separate.
 - Do not merge distinct `Job` rows solely because their `dedupe_key` matches. Cross-source matching is a later, separately specified feature.
@@ -322,7 +325,7 @@ Historical verification for the Phase 2.2.2 URL-resolution/targeted-retrieval ch
 
 The full suite completed and printed its final passing summary. Warnings were present but did not fail the run.
 
-Current verification (10 December 2026):
+Phase 2.2.4 verification (10 December 2026):
 
 | Verification                              | Result                                                                                    |
 | ----------------------------------------- | ----------------------------------------------------------------------------------------- |
@@ -330,27 +333,39 @@ Current verification (10 December 2026):
 | Full backend regression                   | 566 passed, 0 failed, 3 warnings                                                          |
 | Docker                                    | Backend image rebuilt and backend container started successfully                          |
 | Live OpenAPI route inspection             | `POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, and `GET /api/v1/jobs/{job_id}` confirmed |
-| Real external ATS end-to-end verification | Pending (Phase 2.2.5)                                                                     |
+| Real external ATS end-to-end verification | Pending at that checkpoint (see Phase 2.2.5 verification below)                           |
 
-The manual-ingestion endpoint tests use a stub ingestion service. `JobIngestionService` itself passed its Phase 2.2.3 tests and the full backend suite passed, but a complete real ATS-to-HTTP-to-database workflow has not been exercised and remains Phase 2.2.5 scope.
+The manual-ingestion endpoint tests use a stub ingestion service. `JobIngestionService` itself passed its Phase 2.2.3 tests and the full backend suite passed, but a complete real ATS-to-HTTP-to-database workflow had not been exercised at that checkpoint; Phase 2.2.5 verification is recorded below.
+
+Phase 2.2.5 verification:
+
+| Verification                                   | Result                                                                      |
+| ---------------------------------------------- | --------------------------------------------------------------------------- |
+| Full backend regression                        | 575 passed, 0 failed, 3 warnings                                            |
+| PostgreSQL concurrency and bounded-retry tests | Passed                                                                      |
+| Deterministic end-to-end tests                 | Use `httpx.MockTransport` for ATS responses; no real external ATS contacted |
+| Live external ATS smoke test                   | Pending                                                                     |
+
+Deterministic end-to-end tests verify this system's behavior against mocked ATS responses. They do not verify live ATS availability, live response contents, or rate limits; those are covered only by the pending live external ATS smoke test.
 
 ## 10. Current Implementation Checkpoints
 
-| Commit    | Change                                                     | State                   |
-| --------- | ---------------------------------------------------------- | ----------------------- |
-| `0ee565d` | `feat(geonames): add read-only Admin2 district audit`      | Pushed to `origin/main` |
-| `1f9e527` | `feat(ingestion): add ATS-targeted job URL retrieval`      | Pushed to `origin/main` |
-| `9b555c4` | `feat(ingestion): add transactional job ingestion service` | Pushed to `origin/main` |
+| Commit    | Change                                                      | State                   |
+| --------- | ----------------------------------------------------------- | ----------------------- |
+| `0ee565d` | `feat(geonames): add read-only Admin2 district audit`       | Pushed to `origin/main` |
+| `1f9e527` | `feat(ingestion): add ATS-targeted job URL retrieval`       | Pushed to `origin/main` |
+| `9b555c4` | `feat(ingestion): add transactional job ingestion service`  | Pushed to `origin/main` |
+| `6d1bace` | `Phase 2.2.5 completion (commit message not recorded here)` | Pushed to `origin/main` |
 
 Commit `1f9e527` includes the URL resolver, job-ingestion request/response schemas, targeted ATS retrieval changes, and focused tests. It does not include the ingestion persistence service or Jobs API.
 
-Commit `9b555c4` is the latest pushed application commit and contains the transactional job ingestion service. This document does not record a pushed commit for the Phase 2.2.4 Jobs API; its verification results are recorded in Section 9.
+Commit `9b555c4` contains the transactional job ingestion service. This document does not record which pushed commit introduced the Phase 2.2.4 Jobs API; its verification results are recorded in Section 9. Commit `6d1bace` is the latest pushed application commit and records the Phase 2.2.5 completion.
 
 ## 11. Next Architectural Steps
 
 1. **2.2.3 — Job ingestion service and transactional persistence (complete):** connects resolver, targeted connectors, normalizer, classifier, source/job/posting models, posting locations, and remote eligibility under one atomic write boundary (`JobIngestionService`).
 2. **2.2.4 — Authenticated Jobs API (implemented and verified):** exposes `POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, and `GET /api/v1/jobs/{job_id}` behind `get_current_user` and maps service exceptions to safe HTTP status codes. Verified on 10 December 2026 through 20 focused API tests, the 566-test backend regression, and live OpenAPI route inspection.
-3. **2.2.5 — End-to-end integration and regression (pending):** exercise real external ATS URL submission through the live HTTP endpoint to persistence and API response, including duplicate/concurrency/error/rollback cases and additional integration scenarios.
+3. **2.2.5 — End-to-end integration and regression (complete):** deterministic end-to-end tests using `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and a 575-test full backend regression. Live external ATS smoke testing remains pending. Bulk discovery, background worker orchestration, frontend job-discovery integration, and application automation are not implemented.
 4. Complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification.
 5. Keep Admin2 import blocked until country-specific hierarchy mappings and identity gates receive explicit authorization.
 6. Implement broader location tokenization/resolution and ambiguity/confidence handling.

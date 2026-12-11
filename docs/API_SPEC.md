@@ -63,6 +63,8 @@ All `/api/v1/jobs` endpoints require an active authenticated user via `get_curre
 - `GET /jobs` — Return paginated persisted jobs (`PaginatedJobsResponse`: `items`, `total`, `page`, `page_size`, `has_next`). Supports `page` (default `1`, `>= 1`), `page_size` (default `20`, `1..100`), optional `entry_level_classification` (`likely_entry_level`, `not_entry_level`, `unknown`, `needs_review`), and optional `ats_provider` (`greenhouse`, `lever`, `ashby`). Ordered deterministically by `Job.created_at DESC, Job.id DESC`, with distinct job counts when filtering by `ats_provider`.
 - `GET /jobs/{job_id}` — Return one persisted job (`JobSummary`) and all associated source postings (`list[JobPostingDetail]`, each pairing `JobSourcePostingSummary` and `JobSourceSummary`, ordered by `first_seen_at DESC, id DESC`) as `JobDetailResponse`. Returns `404 Not Found` if `job_id` does not exist and `422 Unprocessable Entity` for invalid UUID syntax. Excludes `raw_payload`, `normalized_snapshot`, `content_hash`, and internal metadata.
  
+Concurrent submissions of the same posting are handled in `JobIngestionService`: a recognized source-identity or posting-identity uniqueness conflict is retried a bounded number of times, each attempt using a new database session. If the conflict persists, `PostingIdentityConflictError` is raised and the route returns `409 Conflict`.
+
 Out-of-scope endpoints not implemented in Phase 2.2.4:
  
 - `POST /api/v1/jobs/discover`
@@ -76,7 +78,14 @@ Out-of-scope endpoints not implemented in Phase 2.2.4:
 - Full backend regression: 566 passed, 0 failed, 3 warnings.
 - Docker: the backend image was rebuilt and the backend container started successfully.
 - Runtime OpenAPI: `POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, and `GET /api/v1/jobs/{job_id}` were confirmed in the running application's `/api/v1/openapi.json`.
-- Not yet performed: real external ATS end-to-end verification through the live HTTP endpoint to the database (Phase 2.2.5).
+- At that checkpoint, real external ATS end-to-end verification through the live HTTP endpoint to the database had not yet been performed; see Phase 2.2.5 verification status below.
+
+#### Phase 2.2.5 verification status
+
+- Full backend regression: 575 passed, 0 failed, 3 warnings (latest verified commit `6d1bace`).
+- Deterministic end-to-end tests use `httpx.MockTransport` for ATS responses. They do not contact a real external ATS.
+- PostgreSQL concurrency and bounded-retry tests passed.
+- Not yet performed: live external ATS smoke testing.
  
 ## 2. Job Discovery: Service-Layer Status Versus HTTP API
  
@@ -92,7 +101,7 @@ The URL resolver in `backend/app/services/job_url_resolver.py` accepts allowlist
  
 `JobNormalizer`, `EntryLevelClassifier`, and `JobIngestionService` (`backend/app/services/job_ingestion_service.py`) implement the deterministic transformation and transactional persistence flow.
  
-`JobIngestionService` and the Phase 2.2.4 FastAPI routes are implemented in code, and the Phase 2.2.4 routes were confirmed in the live running server's OpenAPI schema on 10 December 2026. Real external ATS end-to-end verification remains pending in Phase 2.2.5.
+`JobIngestionService` and the Phase 2.2.4 FastAPI routes are implemented in code, and the Phase 2.2.4 routes were confirmed in the live running server's OpenAPI schema on 10 December 2026. Phase 2.2.5 added deterministic end-to-end tests using `httpx.MockTransport` and PostgreSQL concurrency and bounded-retry tests; live external ATS smoke testing remains pending.
  
 ### Current Phase 2 numbering
  
@@ -103,7 +112,7 @@ The URL resolver in `backend/app/services/job_url_resolver.py` accepts allowlist
 | **2.2.2** | Targeted ATS connector retrieval                    | Complete                                  |
 | **2.2.3** | Job ingestion service and transactional persistence | Complete                                  |
 | **2.2.4** | Authenticated Jobs API                              | Implemented and verified                  |
-| **2.2.5** | End-to-end integration and regression testing       | Pending                                   |
+| **2.2.5** | End-to-end integration and regression testing       | Complete                                  |
  
 ### Job API DTOs
  
@@ -139,7 +148,7 @@ The term **manual ATS URL ingestion** refers to submitting a supported Greenhous
 - **2.2.2 complete:** targeted provider retrieval for the resolved posting.
 - **2.2.3 complete:** orchestration, normalization/classification integration, source/job/posting persistence, idempotency, and atomic rollback behavior (`JobIngestionService`).
 - **2.2.4 implemented and verified (10 December 2026: 20 focused API tests, 566-test backend regression, live OpenAPI route inspection):** authenticated HTTP routes (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registration in the versioned router.
-- **2.2.5 pending:** real external ATS end-to-end verification and additional integration scenarios.
+- **2.2.5 complete:** deterministic end-to-end integration tests using `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and a 575-test full backend regression. Live external ATS smoke testing is still pending. Bulk discovery, background worker orchestration, frontend job-discovery integration, and application automation are not implemented.
  
 Generic JSON-LD `JobPosting` extraction, OpenGraph extraction, and arbitrary career-page scraping are not implemented by the supported-ATS resolver.
  
