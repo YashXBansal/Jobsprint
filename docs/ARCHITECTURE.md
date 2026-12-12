@@ -1,14 +1,16 @@
 # JobSprint System Architecture
 
-**Architecture snapshot:** 10 December 2026
+**Architecture snapshot:** 12 December 2026
 
 **Recorded database migration head:** `0007`
 
 **Imported geographic reference rows:** 230,814 (252 countries + 3,865 Admin1 subdivisions + 226,697 populated places)
 
-**Latest verified pushed application commit:** `6d1bace` (Phase 2.2.5 completion)
+**Latest pushed application commit:** `78030ac` (Phase 2.4.1 job catalogue and responsive navigation)
 
-**Latest verification:** full backend regression 575 passed, 0 failed, 3 warnings; PostgreSQL concurrency and bounded-retry tests passed; deterministic end-to-end tests use `httpx.MockTransport` and do not contact a real external ATS. Live external ATS smoke testing remains pending. The 10 December 2026 verification of the Phase 2.2.4 routes is recorded in Section 9.
+**Backend verification:** the latest recorded full backend regression (11 December 2026) passed with 575 passed, 0 failed, and 3 warnings; PostgreSQL concurrency and bounded-retry tests passed. Deterministic E2E tests use `httpx.MockTransport` and do not contact a real external ATS. Live external ATS smoke testing remains pending. The last evidenced live OpenAPI check for Jobs routes was 10 December 2026.
+
+**Frontend verification (12 December 2026):** `npm run lint`, `npm run typecheck`, and `npm run build` passed after Phase 2.4.1. The production build generated 15 static pages and compiled the dynamic routes. A non-failing Next.js 16.5.1 warning notes that React 18 support is deprecated and React 19 is required before Next.js 17.
 
 This document separates implemented components, database foundations, service-layer capabilities, runtime-verified HTTP routes, and planned workflows. It does not treat schema presence or DTO definitions as proof of an operational service/API.
 
@@ -21,6 +23,8 @@ Candidate / Browser
         |
         v
 Next.js App Router Frontend
+        +--> Authenticated shell (mobile drawer / tablet rail / desktop sidebar)
+        +--> /jobs manual ATS ingestion + shared paginated catalogue
         |
         | /api/v1/*
         v
@@ -80,7 +84,25 @@ Older working notes split the foundation across separate labels for schema, conn
 - Next.js App Router, React, TypeScript, and Tailwind CSS.
 - Public login/onboarding surfaces are separated from authenticated application routes.
 - Dashboard, profile, and Resume Lab surfaces form the established application foundation.
-- Job-discovery/dossier UI integration is not claimed as a verified end-to-end path in this snapshot.
+- Profile and Resume Lab responsive refinements are complete (`9cef09b`).
+- The authenticated application shell and first Job Discovery catalogue experience are implemented (`78030ac`).
+- `/jobs` preserves manual ATS ingestion and adds the shared paginated catalogue, using the existing `listJobs()` helper and backend pagination metadata. Classification/provider filter controls are the next milestone (Phase 2.4.2).
+- `JobCard` renders title, company, optional location, entry-level classification, optional description preview, and a `/jobs/{id}` link. The complete dossier UI remains Phase 2.4.3.
+- Responsive shell breakpoints: mobile drawer below 768px, compact tablet rail from 768px to 1023px, and full sidebar at 1024px and above.
+
+### Frontend catalogue and responsive shell — Phase 2.4.1
+
+The frontend consumes the existing authenticated Jobs API; Phase 2.4.1 did not add HTTP routes, database tables, migrations, or dependencies.
+
+- `frontend/src/app/(app)/jobs/page.tsx` retains the manual ATS ingestion form and result presentation, then renders the shared catalogue below it.
+- Initial catalogue retrieval uses `listJobs({ page: 1, page_size: 20 })`. Page changes call the same helper with backend pagination parameters. The UI uses the response's `items`, `total`, `page`, `page_size`, and `has_next` values rather than paginating a locally downloaded full dataset.
+- A monotonically increasing request sequence prevents stale catalogue responses from overwriting a newer page selection. Loading, retryable error, empty-catalogue, out-of-range-page, and result states are represented in the UI.
+- Successful ingestion, including an idempotent duplicate result, triggers a refresh of catalogue page 1.
+- `frontend/src/components/jobs/JobCard.tsx` handles blank/null location and description values and does not infer ATS provider information that is not present in `JobSummary`.
+- The backend already accepts `entry_level_classification` and `ats_provider` on `GET /jobs`, but the Phase 2.4.1 frontend does not yet expose those controls. Phase 2.4.2 adds them without requiring a new endpoint.
+- The catalogue's details link targets `/jobs/{id}`. The backend detail endpoint exists; the full dossier UI is Phase 2.4.3.
+
+The responsive application shell is controlled by `frontend/src/app/(app)/layout.tsx`, `Sidebar.tsx`, and `TopNav.tsx`. It uses a mobile drawer below 768px, a compact rail at 768–1023px, and a full sidebar at 1024px and above. The drawer handles backdrop close, Escape close, focus restoration/trapping, and background-scroll locking.
 
 ### Backend API — `backend/app/api/`
 
@@ -348,29 +370,39 @@ Phase 2.2.5 verification:
 
 Deterministic end-to-end tests verify this system's behavior against mocked ATS responses. They do not verify live ATS availability, live response contents, or rate limits; those are covered only by the pending live external ATS smoke test.
 
+### Frontend verification — 12 December 2026
+
+| Check                                                 | Result                                                                |
+| ----------------------------------------------------- | --------------------------------------------------------------------- |
+| `npm run lint`                                        | Passed                                                                |
+| `npm run typecheck` (`next typegen` + `tsc --noEmit`) | Passed                                                                |
+| `npm run build`                                       | Passed; 15 static pages generated and dynamic routes compiled         |
+| Local frontend/backend recreation and app smoke check | User reported no errors; detailed scenario inventory was not recorded |
+
+The production build emitted a non-failing warning that React 18 support is deprecated in Next.js 16.5.1 and will be removed in Next.js 17. React 19 migration is tracked separately and was not part of Phase 2.4.1.
+
 ## 10. Current Implementation Checkpoints
 
-| Commit    | Change                                                      | State                   |
-| --------- | ----------------------------------------------------------- | ----------------------- |
-| `0ee565d` | `feat(geonames): add read-only Admin2 district audit`       | Pushed to `origin/main` |
-| `1f9e527` | `feat(ingestion): add ATS-targeted job URL retrieval`       | Pushed to `origin/main` |
-| `9b555c4` | `feat(ingestion): add transactional job ingestion service`  | Pushed to `origin/main` |
-| `6d1bace` | `Phase 2.2.5 completion (commit message not recorded here)` | Pushed to `origin/main` |
+| Commit    | Change                                                            | State                                        |
+| --------- | ----------------------------------------------------------------- | -------------------------------------------- |
+| `8826bab` | `docs: record Phase 2.2.5 verification and roadmap status`        | Pushed to `origin/main`                      |
+| `494e36e` | `feat(frontend): integrate ATS job ingestion and upgrade Next.js` | Pushed to `origin/main`                      |
+| `9cef09b` | `fix: improve mobile profile and resume layouts`                  | Pushed to `origin/main`                      |
+| `78030ac` | `feat: add paginated job catalogue and responsive navigation`     | Pushed to `origin/main`; current `main` head |
 
-Commit `1f9e527` includes the URL resolver, job-ingestion request/response schemas, targeted ATS retrieval changes, and focused tests. It does not include the ingestion persistence service or Jobs API.
-
-Commit `9b555c4` contains the transactional job ingestion service. This document does not record which pushed commit introduced the Phase 2.2.4 Jobs API; its verification results are recorded in Section 9. Commit `6d1bace` is the latest pushed application commit and records the Phase 2.2.5 completion.
+The two latest frontend milestones were validated with `npm run lint`, `npm run typecheck`, and `npm run build` on 12 December 2026.
 
 ## 11. Next Architectural Steps
 
-1. **2.2.3 — Job ingestion service and transactional persistence (complete):** connects resolver, targeted connectors, normalizer, classifier, source/job/posting models, posting locations, and remote eligibility under one atomic write boundary (`JobIngestionService`).
-2. **2.2.4 — Authenticated Jobs API (implemented and verified):** exposes `POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, and `GET /api/v1/jobs/{job_id}` behind `get_current_user` and maps service exceptions to safe HTTP status codes. Verified on 10 December 2026 through 20 focused API tests, the 566-test backend regression, and live OpenAPI route inspection.
-3. **2.2.5 — End-to-end integration and regression (complete):** deterministic end-to-end tests using `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and a 575-test full backend regression. Live external ATS smoke testing remains pending. Bulk discovery, background worker orchestration, frontend job-discovery integration, and application automation are not implemented.
-4. Complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification.
-5. Keep Admin2 import blocked until country-specific hierarchy mappings and identity gates receive explicit authorization.
-6. Implement broader location tokenization/resolution and ambiguity/confidence handling.
-7. Design and verify bulk discovery orchestration, worker deployment, and outbox dispatch before describing them as active.
-8. Continue downstream matching/scoring, resume tailoring, approval-gated application automation, tracking, notification, and analytics.
+1. **2.4.2 — Catalogue filters (next):** expose the existing `entry_level_classification` and `ats_provider` query parameters in the frontend; reset pagination when filters change and preserve selected filters during page navigation. No new backend endpoint is expected.
+2. **2.4.3 — Job dossier:** implement the frontend detail page using the existing `GET /api/v1/jobs/{job_id}` contract, including loading, not-found, and error states and source-posting details.
+3. **2.4.4 — Integration and regression:** exercise filtering, pagination, detail navigation, manual ingestion, error handling, and responsive behavior together.
+4. **External ATS verification:** perform a controlled live smoke test against a supported external ATS; existing deterministic E2E tests use mocked ATS responses.
+5. Complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification.
+6. Keep Admin2 import blocked until country-specific hierarchy mappings and identity gates receive explicit authorization.
+7. Implement broader location tokenization/resolution and ambiguity/confidence handling.
+8. Design and verify bulk discovery orchestration, worker deployment, and outbox dispatch before describing them as active.
+9. Continue downstream matching/scoring, resume tailoring, approval-gated application automation, tracking, notifications, and analytics.
 
 ## 12. GeoNames Attribution
 

@@ -6,13 +6,17 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 ## Current Project Status
 
-**Documentation snapshot:** 11 December 2026
+**Documentation snapshot:** 12 December 2026
 
-**Latest verified pushed application commit:** `6d1bace` — `feat(ingestion): add bounded identity race retries and PostgreSQL E2E coverage`
+**Latest pushed application commit:** `78030ac` — `feat: add paginated job catalogue and responsive navigation`
+
+**Immediately preceding UI commit:** `9cef09b` — `fix: improve mobile profile and resume layouts`
 
 **Recorded Alembic migration head:** `0007`
 
-**Latest full backend test run (11 December 2026):** 575 passed, 0 failed, 3 warnings.
+**Latest recorded full backend test run (11 December 2026):** 575 passed, 0 failed, 3 warnings.
+
+**Latest frontend validation (12 December 2026):** `npm run lint`, `npm run typecheck`, and `npm run build` passed after the Phase 2.4.1 catalogue and responsive-shell changes. The production build generated 15 static pages and compiled the dynamic routes successfully. The build emitted a non-failing Next.js 16 warning that React 18 support is deprecated and React 19 is required before Next.js 17.
 
 **PostgreSQL concurrency and bounded-retry tests:** passed.
 
@@ -38,17 +42,23 @@ On 11 December 2026, Phase 2.2.5 completed deterministic end-to-end integration 
 - **Phase 2.2.2 — Targeted ATS connector retrieval:** direct Greenhouse and Lever posting retrieval and exact canonical-URL lookup through Ashby's public board API. Targeted retrieval tests plus URL-resolver tests total 133 passing tests.
 - **Phase 2.2.3 — Job ingestion service and transactional persistence:** `JobIngestionService` implemented and verified (20/20 focused tests; 546/546 backend suite at the Phase 2.2.3 checkpoint).
 - **Phase 2.2.4 — Authenticated Jobs API:** implemented and verified through 20/20 focused API tests (2 warnings), the full backend regression (566 passed, 3 warnings), and live OpenAPI route inspection on 10 December 2026. Its manual-ingestion endpoint tests use a stub ingestion service.
-- **Phase 2.2.5 — End-to-end integration and regression:** complete. Deterministic end-to-end tests use `httpx.MockTransport`; PostgreSQL concurrency and bounded-retry tests passed; the full backend regression passed with 575 passed, 0 failed, 3 warnings (`6d1bace`). Live external ATS smoke testing is still pending.
-- **Documentation/API boundary:** the 7 December 2026 live OpenAPI inspection (historical) exposed authentication and profile/resume routes only. The 10 December 2026 inspection of the running application confirmed `POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, and `GET /api/v1/jobs/{job_id}`.
+- **Phase 2.2.5 — End-to-end integration and regression:** complete. Deterministic end-to-end tests use `httpx.MockTransport`; PostgreSQL concurrency and bounded-retry tests passed; the full backend regression passed with 575 passed, 0 failed, 3 warnings (11 December 2026 recorded result). Live external ATS smoke testing is still pending.
+- **Frontend Phase 2.4.1 — Job catalogue and responsive application shell:** implemented and pushed in `78030ac`. The `/jobs` page retains manual ATS ingestion and now displays the shared persisted catalogue using backend-driven pagination (20 jobs per page), reusable job cards, loading/error/empty/out-of-range states, and previous/next controls.
+- **Frontend responsive refinement:** profile and Resume Lab mobile layouts were completed in `9cef09b`; the authenticated shell now includes a mobile navigation drawer, tablet compact rail, and full desktop sidebar in `78030ac`.
+- **Documentation/API boundary:** the backend Jobs API contract remains the three routes confirmed in live OpenAPI on 10 December 2026. The 12 December frontend work consumes those existing routes; it adds no backend endpoint or database migration.
 
 ### Current milestone and remaining work
 
-- **Phase 2.2.4 — Authenticated Jobs API.** Implemented in code (`backend/app/api/v1/jobs.py` and `backend/app/api/v1/router.py`) and verified through focused API tests, full backend regression, and live OpenAPI route inspection (10 December 2026).
-- **Phase 2.2.5 — End-to-end integration and regression.** Complete. **Still pending:** live external ATS smoke testing.
+- **Phase 2.4.1 — Job catalogue and responsive application shell:** complete, frontend-validated, committed, and pushed (`78030ac`).
+- **Profile/Resume Lab responsive refinement:** complete, frontend-validated, committed, and pushed (`9cef09b`).
+- **Next milestone — Phase 2.4.2: Catalogue filters.** Add entry-level classification and ATS-provider filters, reset behavior, and pagination reset/persistence behavior. The backend already supports both filter query parameters; the frontend controls are not implemented yet.
+- **Phase 2.4.3 — Job dossier:** implement the frontend detail experience using the existing `GET /api/v1/jobs/{job_id}` endpoint. The catalogue's View Details link is present; the complete dossier UI remains future work.
+- **Phase 2.4.4 — Integration and regression:** verify filters, pagination, job detail, manual ingestion, error states, and responsive behavior together.
+- **Phase 2.2.5 external verification:** live external ATS smoke testing remains pending; the recorded deterministic E2E tests use mocked ATS responses.
 - Remaining geographic work includes GeoNames alternate-name import, authoritative ISO 3166-2 crosswalk verification, and broader location-string resolution/ambiguity handling.
-- Bulk discovery orchestration, worker deployment, outbox dispatch, frontend integration, and downstream matching/application workflows remain separate future work.
+- Bulk discovery orchestration, worker deployment, outbox dispatch, matching/scoring, resume tailoring, and approval-gated application workflows remain separate future work.
 
-> **Important status rule:** Phase 2.2 manual ATS URL ingestion is complete through 2.2.5, verified by automated API tests, deterministic end-to-end tests with mocked ATS transport (`httpx.MockTransport`), PostgreSQL concurrency and bounded-retry tests, the full backend regression, and live OpenAPI route inspection. Live external ATS smoke testing has not yet been performed. Bulk discovery, background worker orchestration, frontend job-discovery integration, and application automation are not implemented.
+> **Important status rule:** manual ATS URL ingestion and the first frontend shared-catalogue experience are implemented. The frontend currently requests catalogue pages using `page` and `page_size`; classification/provider filter controls are the next milestone. The backend detail endpoint exists, but the complete frontend dossier remains planned. Live external ATS smoke testing, bulk discovery workers, and application automation are not claimed as complete.
 
 ## Phase numbering and roadmap
 
@@ -62,6 +72,7 @@ The current Phase 2 numbering is consolidated as follows. Earlier working notes 
 | **2.2.3** | Job ingestion service and transactional persistence                                                                                    | Complete                 |
 | **2.2.4** | Authenticated Jobs API                                                                                                                 | Implemented and verified |
 | **2.2.5** | End-to-end integration and regression testing                                                                                          | Complete                 |
+| **2.4.1** | Frontend shared job catalogue and responsive application shell                                                                         | Complete and validated   |
 
 GeoNames dataset and importer details are a supporting workstream within the Phase 2.1 foundation. Historical commit messages and older notes may contain earlier subsection labels; the table above is the current roadmap numbering.
 
@@ -94,7 +105,7 @@ The provider connector layer uses `BaseConnector`, `RawJobPosting`, and `Connect
 - **Lever:** public postings API support for global and EU regions, pagination, compensation parsing, and individual posting retrieval.
 - **Ashby:** public job-board retrieval and exact canonical posting URL lookup. Ashby records may have `external_job_id = None`; the model permits this and canonical URL is the alternative posting identity.
 
-The adapters are service-layer components. Their presence alone does not make discovery HTTP endpoints or frontend integration available. Connector tests mock HTTP responses.
+The adapters are service-layer components. Their presence alone does not make bulk discovery HTTP endpoints or automated discovery orchestration available. The separate manual-ingestion HTTP flow and its first frontend catalogue integration are described in Phases 2.2 and 2.4.1. Connector tests mock HTTP responses.
 
 #### Normalization and entry-level classification
 
@@ -146,12 +157,12 @@ Verification: `backend/tests/test_job_url_resolver.py` — 59 passed.
 
 Verification: the focused command covering Ashby, Greenhouse, Lever, and URL resolver tests completed with **133 passed**. The full backend suite completed with **526 passed and 3 warnings** at that checkpoint.
 
-Recent verified checkpoints:
+Recent pushed repository checkpoints (from the current `main` history):
 
-- `0ee565d` — `feat(geonames): add read-only Admin2 district audit`.
-- `1f9e527` — `feat(ingestion): add ATS-targeted job URL retrieval` (pushed to `origin/main`).
-- `9b555c4` (`9b555c4770729ba2850b80d1e1ef35c3b11c54f6`) — `feat(ingestion): add transactional job ingestion service`.
-- `6d1bace` — `feat(ingestion): add bounded identity race retries and PostgreSQL E2E coverage`
+- `8826bab` — `docs: record Phase 2.2.5 verification and roadmap status`.
+- `494e36e` — `feat(frontend): integrate ATS job ingestion and upgrade Next.js`.
+- `9cef09b` — `fix: improve mobile profile and resume layouts`.
+- `78030ac` — `feat: add paginated job catalogue and responsive navigation` (current `origin/main` head).
 
 #### 2.2.3 — Job ingestion service and transactional persistence (complete)
 
@@ -180,19 +191,33 @@ Verification (10 December 2026):
 - Deterministic end-to-end tests use `httpx.MockTransport` to supply ATS responses. They do not contact a real external ATS.
 - `JobIngestionService` retries a recognized source-identity or posting-identity uniqueness race a bounded number of times, using a new database session for each attempt. If the conflict persists, it raises `PostingIdentityConflictError`, which the Jobs API maps to `409 Conflict`.
 - PostgreSQL concurrency and bounded-retry tests passed.
-- Full backend regression: 575 passed, 0 failed, 3 warnings (`6d1bace`).
+- Full backend regression: 575 passed, 0 failed, 3 warnings (11 December 2026 recorded result).
 
-Not yet performed: live external ATS smoke testing. Bulk discovery, background worker orchestration, frontend job-discovery integration, and application automation are not implemented.
+Not yet performed: live external ATS smoke testing. Bulk discovery and background worker orchestration are not implemented. The first frontend catalogue integration is complete under Phase 2.4.1; catalogue filters, the full dossier UI, and application automation remain future work.
+
+### Phase 2.4.1 — Frontend job catalogue and responsive application shell
+
+Committed and pushed in `78030ac` (12 December 2026), following the profile/resume responsive refinement in `9cef09b`.
+
+- The existing `/jobs` manual ATS ingestion workflow remains available, including URL validation, optional fallback company name, created-versus-duplicate result handling, and the original posting link.
+- The same page loads the shared persisted job catalogue through the existing `listJobs()` helper. It requests page 1 with a page size of 20 and uses backend pagination metadata for Previous/Next navigation; it does not download the full catalogue for client-side pagination.
+- Reusable `frontend/src/components/jobs/JobCard.tsx` displays job title, company, location when available, entry-level classification, a description preview when available, and a link to `/jobs/{id}`. It does not invent ATS provider data absent from the list response.
+- Catalogue states include initial loading, request errors with retry, an empty catalogue, an out-of-range page, and paginated results. Request sequence protection prevents stale page responses from replacing newer results.
+- The authenticated application shell uses a mobile slide-out navigation drawer below 768px, a compact navigation rail from 768px through 1023px, and the full sidebar from 1024px upward. The mobile drawer supports backdrop close, Escape close, focus management, and background-scroll locking.
+- Profile and Resume Lab mobile layout refinements are in `9cef09b`.
+- Frontend validation on 12 December 2026: `npm run lint`, `npm run typecheck`, and `npm run build` passed. User-reported local frontend/backend recreation and app testing produced no errors. The build emitted the non-failing React 18 deprecation warning under Next.js 16.5.1; React 19 migration is separate technical debt.
+
+**Not included in Phase 2.4.1:** classification/provider filter controls (Phase 2.4.2), the complete job dossier UI (Phase 2.4.3), bulk ATS discovery, worker/scheduler deployment, or automatic application submission.
 
 ## Technology Stack
 
 | Layer                         | Technology                                                                                                           |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------- | 
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | Frontend                      | Next.js App Router, React, TypeScript, Tailwind CSS                                                                  |
 | Backend API                   | FastAPI, Pydantic v2                                                                                                 |
 | ORM / migrations              | SQLAlchemy 2.0, Alembic                                                                                              |
 | Primary database              | PostgreSQL 16                                                                                                        |
-| Test database                 | SQLite for standard backend tests; PostgreSQL (`jobsprint_test`) for concurrency and bounded-retry integration tests |     
+| Test database                 | SQLite for standard backend tests; PostgreSQL (`jobsprint_test`) for concurrency and bounded-retry integration tests |
 | Cache / broker infrastructure | Redis 7                                                                                                              |
 | HTTP connectors               | `httpx`                                                                                                              |
 | Resume extraction             | PyMuPDF, `python-docx`                                                                                               |
@@ -323,9 +348,11 @@ git diff --cached --check
 
 ## Roadmap After This Snapshot
 
-- **2.2.3 (complete):** implemented and tested Job ingestion orchestration and atomic persistence using the existing models and identity constraints.
-- **2.2.4 (implemented and verified):** implemented and registered authenticated Jobs API routes (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`), verified through focused API tests, full backend regression, and live OpenAPI route inspection on 10 December 2026.
-- **2.2.5 (complete):** deterministic end-to-end tests with `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and a 575-test full backend regression. Live external ATS smoke testing remains pending, followed by frontend job-flow integration.
+- **2.2.5 (complete):** deterministic end-to-end tests with `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and a 575-test full backend regression. Live external ATS smoke testing remains pending.
+- **2.4.1 (complete):** frontend manual-ingestion integration, shared job catalogue, backend-driven pagination, reusable job cards, and responsive application navigation. Frontend lint, typecheck, and production build passed on 12 December 2026.
+- **2.4.2 (next):** add entry-level classification and ATS-provider filters; reset pagination when filters change; preserve active filters while navigating catalogue pages. No backend endpoint change is expected because the existing `GET /jobs` API already supports these query parameters.
+- **2.4.3:** implement the complete `/jobs/{id}` dossier UI using the existing detail endpoint.
+- **2.4.4:** integration and regression across filters, pagination, dossier, manual ingestion, API failures, and responsive layouts.
 - Complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification.
 - Design any further Admin2/district import only where country-specific hierarchy semantics and identity gates are verified; keep automatic insertion disabled until explicitly authorized.
 - Implement global location tokenization/resolution, ambiguity and confidence handling, and production posting-location integration.
