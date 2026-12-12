@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Briefcase,
@@ -14,23 +14,20 @@ import {
   MapPin,
   Tag,
   Server,
+  ChevronLeft,
+  ChevronRight,
+  RotateCw,
+  Inbox,
 } from "lucide-react";
-import { ingestJob } from "@/lib/jobs";
-import { JobIngestRequest, JobIngestResponse } from "@/types";
+import { ingestJob, listJobs } from "@/lib/jobs";
+import {
+  JobIngestRequest,
+  JobIngestResponse,
+  PaginatedJobsResponse,
+} from "@/types";
+import { JobCard, formatClassificationLabel } from "@/components/jobs/JobCard";
 
-function formatClassificationLabel(value: string): string {
-  switch (value) {
-    case "likely_entry_level":
-      return "Likely Entry Level";
-    case "not_entry_level":
-      return "Not Entry Level";
-    case "needs_review":
-      return "Needs Review";
-    case "unknown":
-    default:
-      return "Unknown";
-  }
-}
+const CATALOGUE_PAGE_SIZE = 20;
 
 function formatProviderLabel(provider: string): string {
   switch (provider) {
@@ -84,6 +81,13 @@ function validateUrlInput(rawUrl: string): string | null {
   return null;
 }
 
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
+  }
+  return fallback;
+}
+
 export default function JobsPage() {
   const [urlInput, setUrlInput] = useState("");
   const [companyNameInput, setCompanyNameInput] = useState("");
@@ -91,6 +95,69 @@ export default function JobsPage() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<JobIngestResponse | null>(null);
+
+  const [catalogue, setCatalogue] = useState<PaginatedJobsResponse | null>(
+    null,
+  );
+  const [requestedPage, setRequestedPage] = useState(1);
+  const [catalogueLoading, setCatalogueLoading] = useState(true);
+  const [catalogueError, setCatalogueError] = useState<string | null>(null);
+  const catalogueRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    const requestId = ++catalogueRequestIdRef.current;
+
+    listJobs({ page: 1, page_size: CATALOGUE_PAGE_SIZE })
+      .then((data) => {
+        if (!active || requestId !== catalogueRequestIdRef.current) return;
+        setCatalogue(data);
+        setRequestedPage(data.page);
+        setCatalogueError(null);
+      })
+      .catch((err: unknown) => {
+        if (!active || requestId !== catalogueRequestIdRef.current) return;
+        setCatalogueError(
+          getErrorMessage(err, "Unable to load the job catalogue."),
+        );
+      })
+      .finally(() => {
+        if (!active || requestId !== catalogueRequestIdRef.current) return;
+        setCatalogueLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const fetchCataloguePage = async (targetPage: number) => {
+    const safePage = Math.max(1, Math.floor(targetPage));
+    const requestId = ++catalogueRequestIdRef.current;
+
+    setRequestedPage(safePage);
+    setCatalogueLoading(true);
+    setCatalogueError(null);
+
+    try {
+      const data = await listJobs({
+        page: safePage,
+        page_size: CATALOGUE_PAGE_SIZE,
+      });
+      if (requestId !== catalogueRequestIdRef.current) return;
+      setCatalogue(data);
+      setRequestedPage(data.page);
+    } catch (err: unknown) {
+      if (requestId !== catalogueRequestIdRef.current) return;
+      setCatalogueError(
+        getErrorMessage(err, "Unable to load the job catalogue."),
+      );
+    } finally {
+      if (requestId === catalogueRequestIdRef.current) {
+        setCatalogueLoading(false);
+      }
+    }
+  };
 
   const handleUrlChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setUrlInput(e.target.value);
@@ -131,13 +198,12 @@ export default function JobsPage() {
       setResult(response);
       setUrlInput(trimmedUrl);
       setCompanyNameInput(trimmedCompany);
+      void fetchCataloguePage(1);
     } catch (err: unknown) {
       setResult(null);
-      if (err instanceof Error && err.message.trim()) {
-        setSubmitError(err.message);
-      } else {
-        setSubmitError("Unable to ingest job posting. Please try again.");
-      }
+      setSubmitError(
+        getErrorMessage(err, "Unable to ingest job posting. Please try again."),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -159,12 +225,31 @@ export default function JobsPage() {
   const descriptionDisplay = result?.job.description_text?.trim() || null;
   const externalPostingUrl = result ? getExternalPostingUrl(result) : null;
 
+  const items = catalogue?.items ?? [];
+  const totalJobs = catalogue?.total ?? 0;
+  const currentPage = catalogue?.page ?? requestedPage;
+  const pageSize = catalogue?.page_size ?? CATALOGUE_PAGE_SIZE;
+  const hasNext = catalogue?.has_next ?? false;
+  const totalPages = totalJobs > 0 ? Math.ceil(totalJobs / pageSize) : 1;
+  const isInitialLoad = catalogue === null && catalogueLoading;
+  const isEmptyCatalogue =
+    !catalogueLoading &&
+    !catalogueError &&
+    catalogue !== null &&
+    totalJobs === 0;
+  const isOutOfRangePage =
+    !catalogueLoading &&
+    !catalogueError &&
+    catalogue !== null &&
+    totalJobs > 0 &&
+    items.length === 0;
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
+    <div className="space-y-6 min-w-0">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="min-w-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-ocean-500/10 border border-ocean-500/30 flex items-center justify-center text-ocean-400">
+            <div className="w-8 h-8 shrink-0 rounded-lg bg-ocean-500/10 border border-ocean-500/30 flex items-center justify-center text-ocean-400">
               <Briefcase className="w-4 h-4" />
             </div>
             <h1 className="text-xl font-semibold text-slate-100">
@@ -181,7 +266,7 @@ export default function JobsPage() {
       </div>
 
       {/* Manual ATS Ingestion Form */}
-      <section className="rounded-xl border border-borderSubtle bg-surface p-6 space-y-5">
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-5 min-w-0">
         <div className="border-b border-borderSubtle pb-3">
           <h2 className="text-sm font-semibold text-slate-100">
             Manual ATS Posting Ingestion
@@ -194,7 +279,7 @@ export default function JobsPage() {
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            <div className="lg:col-span-2">
+            <div className="lg:col-span-2 min-w-0">
               <label
                 htmlFor="job-posting-url"
                 className="block text-xs text-slate-400 mb-1.5"
@@ -209,11 +294,11 @@ export default function JobsPage() {
                 value={urlInput}
                 onChange={handleUrlChange}
                 placeholder="https://boards.greenhouse.io/company/jobs/123456"
-                className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 disabled:opacity-60"
+                className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40 disabled:opacity-60"
               />
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label
                 htmlFor="fallback-company-name"
                 className="block text-xs text-slate-400 mb-1.5"
@@ -228,7 +313,7 @@ export default function JobsPage() {
                 value={companyNameInput}
                 onChange={handleCompanyNameChange}
                 placeholder="Used only if unverified"
-                className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 disabled:opacity-60"
+                className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40 disabled:opacity-60"
               />
             </div>
           </div>
@@ -249,22 +334,22 @@ export default function JobsPage() {
               className="p-3.5 rounded-lg bg-red-950/50 border border-red-800/60 text-xs text-red-300 flex items-start gap-2.5"
             >
               <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-medium text-red-200">
-                  Ingestion Failed
+              <div className="min-w-0">
+                <div className="font-medium text-red-200">Ingestion Failed</div>
+                <div className="mt-0.5 text-red-300/90 break-words">
+                  {submitError}
                 </div>
-                <div className="mt-0.5 text-red-300/90">{submitError}</div>
               </div>
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-3 pt-1">
+          <div className="flex flex-col-reverse md:flex-row md:items-center md:justify-end gap-2.5 md:gap-3 pt-1">
             {(result || submitError || urlInput || companyNameInput) && (
               <button
                 type="button"
                 disabled={submitting}
                 onClick={handleReset}
-                className="px-4 py-2.5 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-300 transition-colors disabled:opacity-50"
+                className="w-full md:w-auto min-h-[44px] md:min-h-[40px] px-4 py-2.5 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-300 transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
               >
                 Clear
               </button>
@@ -272,11 +357,11 @@ export default function JobsPage() {
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-white text-xs font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+              className="w-full md:w-auto min-h-[44px] md:min-h-[40px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-white text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
             >
               {submitting ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none" />
                   <span>Ingesting Posting...</span>
                 </>
               ) : (
@@ -291,7 +376,7 @@ export default function JobsPage() {
       {result && (
         <section
           aria-live="polite"
-          className={`rounded-xl border p-6 space-y-5 ${
+          className={`rounded-xl border p-4 sm:p-6 space-y-5 min-w-0 ${
             result.created
               ? "border-emerald-700/60 bg-surface"
               : "border-ocean-500/40 bg-surface"
@@ -300,7 +385,7 @@ export default function JobsPage() {
           {result.created ? (
             <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-800/60 flex items-start gap-3">
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              <div className="text-xs">
+              <div className="text-xs min-w-0">
                 <div className="font-semibold text-emerald-200">
                   New Job Posting Ingested
                 </div>
@@ -313,7 +398,7 @@ export default function JobsPage() {
           ) : (
             <div className="p-3.5 rounded-lg bg-ocean-500/10 border border-ocean-500/30 flex items-start gap-3">
               <CopyCheck className="w-4 h-4 text-ocean-400 shrink-0 mt-0.5" />
-              <div className="text-xs">
+              <div className="text-xs min-w-0">
                 <div className="font-semibold text-ocean-400">
                   Posting Already Exists in Catalogue
                 </div>
@@ -326,31 +411,31 @@ export default function JobsPage() {
           )}
 
           <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 border-b border-borderSubtle pb-4">
-            <div className="space-y-1">
-              <h3 className="text-lg font-semibold text-slate-100">
+            <div className="space-y-1 min-w-0">
+              <h3 className="text-lg font-semibold text-slate-100 break-words">
                 {result.job.title}
               </h3>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-300">
-                <span className="inline-flex items-center gap-1.5">
-                  <Building2 className="w-3.5 h-3.5 text-ocean-400" />
-                  <span>{result.job.company_name}</span>
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Building2 className="w-3.5 h-3.5 text-ocean-400 shrink-0" />
+                  <span className="break-words">{result.job.company_name}</span>
                 </span>
                 {locationDisplay && (
-                  <span className="inline-flex items-center gap-1.5 text-slate-400">
-                    <MapPin className="w-3.5 h-3.5 text-ocean-400" />
-                    <span>{locationDisplay}</span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-400 min-w-0">
+                    <MapPin className="w-3.5 h-3.5 text-ocean-400 shrink-0" />
+                    <span className="break-words">{locationDisplay}</span>
                   </span>
                 )}
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <div className="flex flex-col md:flex-row md:flex-wrap items-stretch md:items-center gap-2.5 shrink-0">
               {externalPostingUrl && (
                 <a
                   href={externalPostingUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-200 transition-colors"
+                  className="w-full md:w-auto inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-[38px] px-3.5 py-2 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-200 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
                 >
                   <span>Original Posting</span>
                   <ExternalLink className="w-3.5 h-3.5" />
@@ -358,7 +443,7 @@ export default function JobsPage() {
               )}
               <Link
                 href={`/jobs/${result.job.id}`}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-xs font-medium text-white transition-colors"
+                className="w-full md:w-auto inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-[38px] px-3.5 py-2 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-xs font-medium text-white transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
               >
                 <span>View Job Dossier</span>
                 <ArrowUpRight className="w-3.5 h-3.5" />
@@ -366,20 +451,22 @@ export default function JobsPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-            <div className="p-3.5 rounded-lg bg-elevated border border-borderSubtle">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="p-3.5 rounded-lg bg-elevated border border-borderSubtle min-w-0">
               <div className="text-slate-400 flex items-center gap-1.5">
-                <Tag className="w-3.5 h-3.5 text-ocean-400" />
+                <Tag className="w-3.5 h-3.5 text-ocean-400 shrink-0" />
                 <span>Entry-Level Classification</span>
               </div>
               <div className="font-medium text-slate-100 mt-1">
-                {formatClassificationLabel(result.job.entry_level_classification)}
+                {formatClassificationLabel(
+                  result.job.entry_level_classification,
+                )}
               </div>
             </div>
 
-            <div className="p-3.5 rounded-lg bg-elevated border border-borderSubtle">
+            <div className="p-3.5 rounded-lg bg-elevated border border-borderSubtle min-w-0">
               <div className="text-slate-400 flex items-center gap-1.5">
-                <Server className="w-3.5 h-3.5 text-ocean-400" />
+                <Server className="w-3.5 h-3.5 text-ocean-400 shrink-0" />
                 <span>ATS Provider</span>
               </div>
               <div className="font-medium text-slate-100 mt-1">
@@ -387,7 +474,7 @@ export default function JobsPage() {
               </div>
             </div>
 
-            <div className="p-3.5 rounded-lg bg-elevated border border-borderSubtle">
+            <div className="p-3.5 rounded-lg bg-elevated border border-borderSubtle min-w-0">
               <div className="text-slate-400">Source Board</div>
               <div className="font-medium text-slate-100 mt-1 truncate">
                 {result.source.company_name}
@@ -399,17 +486,188 @@ export default function JobsPage() {
           </div>
 
           {descriptionDisplay && (
-            <div className="rounded-lg bg-elevated border border-borderSubtle p-4 space-y-1.5">
+            <div className="rounded-lg bg-elevated border border-borderSubtle p-4 space-y-1.5 min-w-0">
               <div className="text-xs font-medium text-slate-300">
                 Role Overview
               </div>
-              <p className="text-xs text-slate-400 whitespace-pre-line leading-relaxed max-h-60 overflow-y-auto">
+              <p className="text-xs text-slate-400 whitespace-pre-line leading-relaxed max-h-60 overflow-y-auto break-words">
                 {descriptionDisplay}
               </p>
             </div>
           )}
         </section>
       )}
+
+      {/* Shared Job Catalogue */}
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-5 min-w-0">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-borderSubtle pb-3">
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-slate-100">
+              Shared Job Catalogue
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Normalized roles persisted in the shared catalogue, ordered newest
+              first.
+            </p>
+          </div>
+          {catalogue !== null && !catalogueError && (
+            <div className="text-xs text-slate-400 shrink-0">
+              {totalJobs === 1 ? "1 total job" : `${totalJobs} total jobs`}
+            </div>
+          )}
+        </div>
+
+        {/* Loading State */}
+        {catalogueLoading && (
+          <div aria-busy="true" aria-live="polite" className="space-y-3">
+            <div className="flex items-center gap-2 text-xs text-slate-400">
+              <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-ocean-400 shrink-0" />
+              <span>
+                {isInitialLoad
+                  ? "Loading shared job catalogue..."
+                  : `Loading page ${requestedPage}...`}
+              </span>
+            </div>
+            <div className="space-y-3">
+              {[0, 1, 2].map((skeletonIdx) => (
+                <div
+                  key={skeletonIdx}
+                  className="rounded-xl border border-borderSubtle bg-elevated p-4 sm:p-5 space-y-3 animate-pulse motion-reduce:animate-none"
+                >
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="h-4 w-40 sm:w-48 rounded bg-slate-800" />
+                    <div className="h-4 w-28 rounded-full bg-slate-800" />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <div className="h-3.5 w-32 rounded bg-slate-800" />
+                    <div className="h-3.5 w-28 rounded bg-slate-800" />
+                  </div>
+                  <div className="h-3.5 w-3/4 rounded bg-slate-800" />
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Error State */}
+        {!catalogueLoading && catalogueError && (
+          <div
+            role="alert"
+            className="p-4 rounded-xl bg-red-950/50 border border-red-800/60 text-xs text-red-300 flex flex-col md:flex-row md:items-center justify-between gap-3 md:gap-4"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-medium text-red-200">
+                  Failed to Load Job Catalogue
+                </div>
+                <div className="mt-0.5 text-red-300/90 break-words">
+                  {catalogueError}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={catalogueLoading}
+              onClick={() => void fetchCataloguePage(requestedPage)}
+              className="w-full md:w-auto min-h-[44px] md:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-200 transition-colors motion-reduce:transition-none shrink-0 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
+            >
+              <RotateCw className="w-3.5 h-3.5 text-ocean-400" />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
+
+        {/* Empty Catalogue State (total === 0) */}
+        {isEmptyCatalogue && (
+          <div className="rounded-xl border border-borderSubtle bg-elevated p-6 sm:p-8 text-center space-y-2.5">
+            <div className="w-10 h-10 rounded-lg bg-ocean-500/10 border border-ocean-500/30 flex items-center justify-center text-ocean-400 mx-auto">
+              <Inbox className="w-5 h-5" />
+            </div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              No Jobs in Catalogue Yet
+            </h3>
+            <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+              No job postings have been ingested into the shared catalogue yet.
+              Use the manual ATS ingestion form above to add a supported
+              Greenhouse, Lever, or Ashby posting.
+            </p>
+          </div>
+        )}
+
+        {/* Out-of-Range Page State (total > 0, items.length === 0) */}
+        {isOutOfRangePage && (
+          <div className="rounded-xl border border-borderSubtle bg-elevated p-5 sm:p-6 text-center space-y-3">
+            <h3 className="text-sm font-semibold text-slate-100">
+              No Jobs on Page {currentPage}
+            </h3>
+            <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+              Page {currentPage} is beyond the available catalogue range (
+              {totalJobs} {totalJobs === 1 ? "job" : "jobs"} across {totalPages}{" "}
+              {totalPages === 1 ? "page" : "pages"}).
+            </p>
+            <div>
+              <button
+                type="button"
+                disabled={catalogueLoading}
+                onClick={() => void fetchCataloguePage(1)}
+                className="w-full md:w-auto min-h-[44px] md:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-xs font-medium text-white transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
+              >
+                <span>Return to Page 1</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Catalogue Items List */}
+        {!catalogueLoading && !catalogueError && items.length > 0 && (
+          <div className="space-y-3 min-w-0">
+            {items.map((job) => (
+              <JobCard key={job.id} job={job} />
+            ))}
+          </div>
+        )}
+
+        {/* Pagination Controls */}
+        {catalogue !== null && !catalogueError && totalJobs > 0 && (
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-t border-borderSubtle pt-4 text-xs">
+            <div className="text-slate-400 text-center md:text-left">
+              Page{" "}
+              <span className="font-medium text-slate-200">{currentPage}</span>{" "}
+              of{" "}
+              <span className="font-medium text-slate-200">{totalPages}</span>
+              <span className="mx-2 text-slate-600">•</span>
+              <span>
+                {totalJobs} {totalJobs === 1 ? "job" : "jobs"}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 md:flex items-center gap-2 w-full md:w-auto">
+              <button
+                type="button"
+                disabled={catalogueLoading || currentPage <= 1}
+                onClick={() =>
+                  void fetchCataloguePage(Math.max(1, currentPage - 1))
+                }
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-[38px] px-3.5 py-2 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-200 transition-colors motion-reduce:transition-none disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
+              >
+                <ChevronLeft className="w-3.5 h-3.5 shrink-0" />
+                <span>Previous</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={catalogueLoading || !hasNext}
+                onClick={() => void fetchCataloguePage(currentPage + 1)}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-[38px] px-3.5 py-2 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-200 transition-colors motion-reduce:transition-none disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
