@@ -114,16 +114,19 @@ export function ProfileEditor({
   ].filter(Boolean).length;
 
   return (
-    <form onSubmit={handleSave} className="space-y-6">
+    <form
+      onSubmit={handleSave}
+      className="space-y-5 sm:space-y-6 min-w-0 w-full max-w-full"
+    >
       {unconfirmedCount > 0 && (
-        <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-700/50 flex items-start gap-3 text-xs text-amber-200">
+        <div className="p-3.5 sm:p-4 rounded-xl bg-amber-950/30 border border-amber-700/50 flex items-start gap-3 text-xs text-amber-200 min-w-0">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div>
-            <span className="font-semibold block">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <span className="font-semibold block break-words">
               {unconfirmedCount} Eligibility Field(s) Require Explicit Candidate
               Confirmation
             </span>
-            <span className="text-amber-300/80">
+            <span className="text-amber-300/80 block leading-relaxed">
               JobSprint never guesses graduation status, work authorization, or
               relocation eligibility from resume dates. Confirm them below.
             </span>
@@ -131,13 +134,13 @@ export function ProfileEditor({
         </div>
       )}
 
-      {/* Identity & Links */}
-      <section className="rounded-xl border border-borderSubtle bg-surface p-6 space-y-4">
-        <h3 className="text-sm font-semibold text-slate-100 border-b border-borderSubtle pb-3">
+      {/* 1. Identity & Links */}
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-4 min-w-0 w-full max-w-full">
+        <h3 className="text-sm font-semibold text-slate-100 border-b border-borderSubtle pb-3 break-words">
           1. Personal Identity &amp; Verified Links
         </h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 sm:gap-4 min-w-0">
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Full Name
             </label>
@@ -145,11 +148,11 @@ export function ProfileEditor({
               type="text"
               value={form.full_name}
               onChange={(e) => setForm({ ...form, full_name: e.target.value })}
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
               required
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">Phone</label>
             <input
               type="text"
@@ -158,10 +161,10 @@ export function ProfileEditor({
                 setForm({ ...form, phone: e.target.value || null })
               }
               placeholder="+91-XXXXXXXXXX"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Current City
             </label>
@@ -172,10 +175,10 @@ export function ProfileEditor({
                 setForm({ ...form, location_city: e.target.value || null })
               }
               placeholder="Delhi"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               GitHub URL
             </label>
@@ -186,10 +189,10 @@ export function ProfileEditor({
                 setForm({ ...form, github_url: e.target.value || null })
               }
               placeholder="https://github.com/username"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               LinkedIn URL
             </label>
@@ -200,10 +203,10 @@ export function ProfileEditor({
                 setForm({ ...form, linkedin_url: e.target.value || null })
               }
               placeholder="https://linkedin.com/in/username"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Portfolio URL
             </label>
@@ -214,20 +217,20 @@ export function ProfileEditor({
                 setForm({ ...form, portfolio_url: e.target.value || null })
               }
               placeholder="https://portfolio.dev"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
         </div>
       </section>
 
-      {/* Eligibility & Preferences */}
-      <section className="rounded-xl border border-borderSubtle bg-surface p-6 space-y-4">
-        <h3 className="text-sm font-semibold text-slate-100 border-b border-borderSubtle pb-3">
+      {/* 2. Eligibility & Preferences */}
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-4 min-w-0 w-full max-w-full">
+        <h3 className="text-sm font-semibold text-slate-100 border-b border-borderSubtle pb-3 break-words leading-snug">
           2. Eligibility, Authorization &amp; Compensation (Explicit
           Confirmation)
         </h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 sm:gap-4 min-w-0">
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Graduation Status
             </label>
@@ -236,7 +239,7 @@ export function ProfileEditor({
               onChange={(e) =>
                 setForm({ ...form, graduation_status: e.target.value || null })
               }
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             >
               <option value="">Unconfirmed (Select status)</option>
               <option value="graduated">Graduated</option>
@@ -244,7 +247,7 @@ export function ProfileEditor({
               <option value="pre_final_year">Pre-Final Year</option>
             </select>
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Authorized to Work in India?
             </label>
@@ -261,14 +264,14 @@ export function ProfileEditor({
                     e.target.value === "" ? null : e.target.value === "true",
                 })
               }
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             >
               <option value="">Unconfirmed</option>
               <option value="true">Yes — Authorized</option>
               <option value="false">No</option>
             </select>
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Willing to Relocate?
             </label>
@@ -285,14 +288,14 @@ export function ProfileEditor({
                     e.target.value === "" ? null : e.target.value === "true",
                 })
               }
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             >
               <option value="">Unconfirmed</option>
               <option value="true">Yes</option>
               <option value="false">No</option>
             </select>
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Earliest Joining Date
             </label>
@@ -306,10 +309,10 @@ export function ProfileEditor({
                 })
               }
               placeholder="Immediate / e.g. Dec 2026"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Minimum Salary (LPA, Optional)
             </label>
@@ -326,10 +329,10 @@ export function ProfileEditor({
                 })
               }
               placeholder="e.g. 8"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs text-slate-400 mb-1">
               Preferred Salary (LPA, Optional)
             </label>
@@ -346,15 +349,15 @@ export function ProfileEditor({
                 })
               }
               placeholder="e.g. 14"
-              className="w-full rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+              className="w-full min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
             />
           </div>
         </div>
       </section>
 
-      {/* Education */}
-      <section className="rounded-xl border border-borderSubtle bg-surface p-6 space-y-4">
-        <div className="flex items-center justify-between border-b border-borderSubtle pb-3">
+      {/* 3. Education */}
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-4 min-w-0 w-full max-w-full">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-borderSubtle pb-3">
           <h3 className="text-sm font-semibold text-slate-100">3. Education</h3>
           <button
             type="button"
@@ -374,9 +377,10 @@ export function ProfileEditor({
                 ],
               })
             }
-            className="text-xs text-ocean-400 hover:text-ocean-300 flex items-center gap-1"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] md:min-h-[36px] md:min-w-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium text-ocean-400 hover:text-ocean-300 hover:bg-ocean-500/10 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" /> Add Education
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span>Add Education</span>
           </button>
         </div>
 
@@ -390,9 +394,9 @@ export function ProfileEditor({
         {form.educations.map((edu, idx) => (
           <div
             key={idx}
-            className="grid grid-cols-1 md:grid-cols-4 gap-3 p-4 rounded-lg bg-elevated border border-borderSubtle"
+            className="grid grid-cols-1 md:grid-cols-4 gap-3 p-3.5 sm:p-4 rounded-lg bg-elevated border border-borderSubtle min-w-0"
           >
-            <div className="md:col-span-2">
+            <div className="md:col-span-2 min-w-0">
               <label className="block text-[11px] text-slate-400 mb-1">
                 Institution / University
               </label>
@@ -404,10 +408,10 @@ export function ProfileEditor({
                   copy[idx] = { ...edu, institution: e.target.value };
                   setForm({ ...form, educations: copy });
                 }}
-                className="w-full rounded bg-surface border border-borderSubtle px-2.5 py-1.5 text-sm text-slate-100"
+                className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-2.5 py-2 sm:py-1.5 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <label className="block text-[11px] text-slate-400 mb-1">
                 Degree
               </label>
@@ -419,11 +423,11 @@ export function ProfileEditor({
                   copy[idx] = { ...edu, degree: e.target.value };
                   setForm({ ...form, educations: copy });
                 }}
-                className="w-full rounded bg-surface border border-borderSubtle px-2.5 py-1.5 text-sm text-slate-100"
+                className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-2.5 py-2 sm:py-1.5 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
               />
             </div>
-            <div className="flex gap-2">
-              <div className="flex-1">
+            <div className="grid grid-cols-2 gap-2 min-w-0">
+              <div className="min-w-0">
                 <label className="block text-[11px] text-slate-400 mb-1">
                   CGPA
                 </label>
@@ -439,10 +443,10 @@ export function ProfileEditor({
                     };
                     setForm({ ...form, educations: copy });
                   }}
-                  className="w-full rounded bg-surface border border-borderSubtle px-2.5 py-1.5 text-sm text-slate-100"
+                  className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-2.5 py-2 sm:py-1.5 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
                 />
               </div>
-              <div className="flex-1">
+              <div className="min-w-0">
                 <label className="block text-[11px] text-slate-400 mb-1">
                   Grad Year
                 </label>
@@ -459,7 +463,7 @@ export function ProfileEditor({
                     };
                     setForm({ ...form, educations: copy });
                   }}
-                  className="w-full rounded bg-surface border border-borderSubtle px-2.5 py-1.5 text-sm text-slate-100"
+                  className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-2.5 py-2 sm:py-1.5 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
                 />
               </div>
             </div>
@@ -467,25 +471,26 @@ export function ProfileEditor({
         ))}
       </section>
 
-      {/* Skills */}
-      <section className="rounded-xl border border-borderSubtle bg-surface p-6 space-y-4">
-        <h3 className="text-sm font-semibold text-slate-100 border-b border-borderSubtle pb-3">
+      {/* 4. Skills */}
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-4 min-w-0 w-full max-w-full">
+        <h3 className="text-sm font-semibold text-slate-100 border-b border-borderSubtle pb-3 break-words">
           4. Verified Technical Skills ({form.skills.length})
         </h3>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2 min-w-0">
           {form.skills.map((skill) => (
             <span
               key={skill.name}
-              className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs bg-elevated border border-borderSubtle text-slate-200"
+              className="inline-flex items-center gap-1.5 md:gap-2 max-w-full min-w-0 pl-3 pr-1 py-0.5 md:px-3 md:py-1 rounded-full text-xs bg-elevated border border-borderSubtle text-slate-200"
             >
-              <span>{skill.name}</span>
-              <span className="text-[10px] text-slate-500">
+              <span className="break-words min-w-0">{skill.name}</span>
+              <span className="text-[10px] text-slate-500 shrink-0">
                 {skill.category}
               </span>
               <button
                 type="button"
+                aria-label={`Remove ${skill.name}`}
                 onClick={() => removeSkill(skill.name)}
-                className="text-slate-400 hover:text-red-400"
+                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] md:min-w-[24px] md:min-h-[24px] -mr-0.5 md:-mr-1.5 rounded-full text-slate-400 hover:text-red-400 hover:bg-slate-800/80 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
               >
                 ×
               </button>
@@ -493,18 +498,20 @@ export function ProfileEditor({
           ))}
         </div>
 
-        <div className="flex flex-col sm:flex-row gap-2 pt-2">
+        <div className="flex flex-col sm:flex-row gap-2.5 sm:gap-2 pt-2 min-w-0">
           <input
             type="text"
             value={newSkill}
             onChange={(e) => setNewSkill(e.target.value)}
             placeholder="Add skill (e.g. Apache Kafka)"
-            className="flex-1 rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+            aria-label="New skill name"
+            className="w-full sm:flex-1 min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
           />
           <select
             value={newSkillCategory}
             onChange={(e) => setNewSkillCategory(e.target.value)}
-            className="rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-sm text-slate-100"
+            aria-label="Skill category"
+            className="w-full sm:w-auto min-w-0 rounded-lg bg-elevated border border-borderSubtle px-3 py-2.5 sm:py-2 text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
           >
             <option value="Languages">Languages</option>
             <option value="Frontend">Frontend</option>
@@ -515,35 +522,36 @@ export function ProfileEditor({
           <button
             type="button"
             onClick={addSkill}
-            className="px-4 py-2 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-sm text-slate-200"
+            className="w-full sm:w-auto min-h-[44px] md:min-h-[40px] px-4 py-2 rounded-lg bg-elevated hover:bg-slate-800 border border-borderSubtle text-sm text-slate-200 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
           >
             Add Skill
           </button>
         </div>
       </section>
 
-      {/* Projects */}
-      <section className="rounded-xl border border-borderSubtle bg-surface p-6 space-y-4">
-        <div className="flex items-center justify-between border-b border-borderSubtle pb-3">
-          <h3 className="text-sm font-semibold text-slate-100">
+      {/* 5. Projects */}
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-4 min-w-0 w-full max-w-full">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-borderSubtle pb-3">
+          <h3 className="text-sm font-semibold text-slate-100 break-words">
             5. Engineering Projects &amp; Verified Metrics (
             {form.projects.length})
           </h3>
           <button
             type="button"
             onClick={addProject}
-            className="text-xs text-ocean-400 hover:text-ocean-300 flex items-center gap-1"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] md:min-h-[36px] md:min-w-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium text-ocean-400 hover:text-ocean-300 hover:bg-ocean-500/10 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" /> Add Project
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span>Add Project</span>
           </button>
         </div>
 
         {form.projects.map((proj, idx) => (
           <div
             key={idx}
-            className="p-4 rounded-lg bg-elevated border border-borderSubtle space-y-3"
+            className="p-3.5 sm:p-4 rounded-lg bg-elevated border border-borderSubtle space-y-3 min-w-0"
           >
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center justify-between gap-2.5 sm:gap-3 min-w-0">
               <input
                 type="text"
                 value={proj.title}
@@ -552,22 +560,25 @@ export function ProfileEditor({
                   copy[idx] = { ...proj, title: e.target.value };
                   setForm({ ...form, projects: copy });
                 }}
-                className="flex-1 rounded bg-surface border border-borderSubtle px-3 py-1.5 text-sm font-medium text-slate-100"
+                placeholder="Project Title"
+                aria-label="Project title"
+                className="flex-1 min-w-0 w-full rounded bg-surface border border-borderSubtle px-3 py-2 sm:py-1.5 text-sm font-medium text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
               />
               <button
                 type="button"
+                aria-label={`Delete project ${proj.title || idx + 1}`}
                 onClick={() =>
                   setForm({
                     ...form,
                     projects: form.projects.filter((_, i) => i !== idx),
                   })
                 }
-                className="text-slate-400 hover:text-red-400 p-1"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-[36px] md:min-w-[36px] rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-950/30 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
-            <div>
+            <div className="min-w-0">
               <label className="block text-[11px] text-slate-400 mb-1">
                 Key Bullet Points &amp; Metrics (One per line)
               </label>
@@ -579,17 +590,17 @@ export function ProfileEditor({
                   copy[idx] = { ...proj, bullets: e.target.value.split("\n") };
                   setForm({ ...form, projects: copy });
                 }}
-                className="w-full rounded bg-surface border border-borderSubtle px-3 py-2 text-xs text-slate-200"
+                className="w-full min-w-0 max-w-full rounded bg-surface border border-borderSubtle px-3 py-2 text-xs text-slate-200 leading-relaxed focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
               />
             </div>
           </div>
         ))}
       </section>
 
-      {/* Certifications & Programs */}
-      <section className="rounded-xl border border-borderSubtle bg-surface p-6 space-y-4">
-        <div className="flex items-center justify-between border-b border-borderSubtle pb-3">
-          <h3 className="text-sm font-semibold text-slate-100">
+      {/* 6. Certifications & Programs */}
+      <section className="rounded-xl border border-borderSubtle bg-surface p-4 sm:p-6 space-y-4 min-w-0 w-full max-w-full">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-borderSubtle pb-3">
+          <h3 className="text-sm font-semibold text-slate-100 break-words">
             6. Certifications &amp; Programs ({form.certifications.length})
           </h3>
           <button
@@ -610,69 +621,94 @@ export function ProfileEditor({
                 ],
               })
             }
-            className="text-xs text-ocean-400 hover:text-ocean-300 flex items-center gap-1"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] md:min-h-[36px] md:min-w-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium text-ocean-400 hover:text-ocean-300 hover:bg-ocean-500/10 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" /> Add Certification
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span>Add Certification</span>
           </button>
         </div>
 
         {form.certifications.map((cert, idx) => (
           <div
             key={idx}
-            className="p-4 rounded-lg bg-elevated border border-borderSubtle space-y-3"
+            className="p-3.5 sm:p-4 rounded-lg bg-elevated border border-borderSubtle space-y-3 min-w-0"
           >
-            <div className="flex items-center justify-between gap-3">
-              <input
-                type="text"
-                value={cert.name}
-                onChange={(e) => {
-                  const copy = [...form.certifications];
-                  copy[idx] = { ...cert, name: e.target.value };
-                  setForm({ ...form, certifications: copy });
-                }}
-                placeholder="Credential Name"
-                className="flex-1 rounded bg-surface border border-borderSubtle px-3 py-1.5 text-sm font-medium text-slate-100"
-              />
-              <input
-                type="text"
-                value={cert.issuer || ""}
-                onChange={(e) => {
-                  const copy = [...form.certifications];
-                  copy[idx] = { ...cert, issuer: e.target.value || null };
-                  setForm({ ...form, certifications: copy });
-                }}
-                placeholder="Issuer"
-                className="w-40 rounded bg-surface border border-borderSubtle px-3 py-1.5 text-sm text-slate-100"
-              />
-              <label className="flex items-center gap-2 text-xs text-slate-300 shrink-0">
+            <div className="flex flex-col md:flex-row md:items-center gap-3 min-w-0">
+              {/* 1. Credential Name — full width on mobile, flexible on md+ */}
+              <div className="w-full min-w-0 md:flex-1">
+                <label className="block text-[11px] text-slate-400 mb-1 md:sr-only">
+                  Credential Name
+                </label>
                 <input
-                  type="checkbox"
-                  checked={cert.is_verified}
+                  type="text"
+                  value={cert.name}
                   onChange={(e) => {
                     const copy = [...form.certifications];
-                    copy[idx] = { ...cert, is_verified: e.target.checked };
+                    copy[idx] = { ...cert, name: e.target.value };
                     setForm({ ...form, certifications: copy });
                   }}
-                  className="rounded border-borderSubtle bg-surface text-ocean-600 focus:ring-0"
+                  placeholder="Credential Name"
+                  aria-label="Credential Name"
+                  className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-3 py-2 sm:py-1.5 text-sm font-medium text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
                 />
-                <span>Verified</span>
-              </label>
-              <button
-                type="button"
-                onClick={() =>
-                  setForm({
-                    ...form,
-                    certifications: form.certifications.filter(
-                      (_, i) => i !== idx,
-                    ),
-                  })
-                }
-                className="text-slate-400 hover:text-red-400 p-1"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
+              </div>
+
+              {/* 2. Issuer — full width on mobile, compact column on md+ */}
+              <div className="w-full min-w-0 md:w-44 lg:w-56 md:shrink-0">
+                <label className="block text-[11px] text-slate-400 mb-1 md:sr-only">
+                  Issuer
+                </label>
+                <input
+                  type="text"
+                  value={cert.issuer || ""}
+                  onChange={(e) => {
+                    const copy = [...form.certifications];
+                    copy[idx] = { ...cert, issuer: e.target.value || null };
+                    setForm({ ...form, certifications: copy });
+                  }}
+                  placeholder="Issuer"
+                  aria-label="Issuer"
+                  className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-3 py-2 sm:py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
+                />
+              </div>
+
+              {/* 3. Separate action row on mobile containing Verified and Delete */}
+              <div className="flex items-center justify-between gap-3 pt-0.5 md:pt-0 md:justify-end md:shrink-0">
+                <label className="inline-flex items-center gap-2 min-h-[44px] md:min-h-[36px] px-3 md:px-1.5 py-1.5 rounded-lg bg-surface/60 md:bg-transparent border border-borderSubtle md:border-transparent text-xs text-slate-300 cursor-pointer select-none shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={cert.is_verified}
+                    onChange={(e) => {
+                      const copy = [...form.certifications];
+                      copy[idx] = { ...cert, is_verified: e.target.checked };
+                      setForm({ ...form, certifications: copy });
+                    }}
+                    className="h-4 w-4 rounded border-borderSubtle bg-surface text-ocean-600 focus:ring-2 focus:ring-ocean-400"
+                  />
+                  <span>Verified</span>
+                </label>
+
+                <button
+                  type="button"
+                  aria-label={`Delete certification ${cert.name || idx + 1}`}
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      certifications: form.certifications.filter(
+                        (_, i) => i !== idx,
+                      ),
+                    })
+                  }
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] md:min-h-[36px] md:min-w-[36px] px-3 md:px-2 py-1.5 rounded-lg bg-surface/60 md:bg-transparent border border-borderSubtle md:border-transparent text-xs text-slate-400 hover:text-red-400 hover:bg-red-950/30 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  <span className="md:sr-only">Delete</span>
+                </button>
+              </div>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+
+            {/* 4. Issue date and description fields stacked on narrow screens */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 min-w-0">
               <input
                 type="text"
                 value={cert.issue_date || ""}
@@ -682,7 +718,8 @@ export function ProfileEditor({
                   setForm({ ...form, certifications: copy });
                 }}
                 placeholder="Issue Date (e.g. July 2025 or None)"
-                className="rounded bg-surface border border-borderSubtle px-3 py-1.5 text-xs text-slate-200"
+                aria-label="Issue Date"
+                className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-3 py-2 sm:py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
               />
               <input
                 type="text"
@@ -693,30 +730,37 @@ export function ProfileEditor({
                   setForm({ ...form, certifications: copy });
                 }}
                 placeholder="Description / Explanatory bullets"
-                className="rounded bg-surface border border-borderSubtle px-3 py-1.5 text-xs text-slate-200"
+                aria-label="Certification Description"
+                className="w-full min-w-0 rounded bg-surface border border-borderSubtle px-3 py-2 sm:py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
               />
             </div>
           </div>
         ))}
       </section>
 
-      <div className="flex items-center justify-between">
-        <div>
+      {/* 7. Save Area */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 min-w-0">
+        <div className="min-w-0">
           {statusMsg && (
-            <span className="text-xs text-emerald-400 flex items-center gap-1.5">
-              <CheckCircle2 className="w-4 h-4" /> {statusMsg}
+            <span
+              role="status"
+              aria-live="polite"
+              className="text-xs text-emerald-400 inline-flex items-start sm:items-center gap-1.5 break-words"
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+              <span>{statusMsg}</span>
             </span>
           )}
         </div>
         <button
           type="submit"
           disabled={saving}
-          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-white text-sm font-medium transition-colors"
+          className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-white text-sm font-medium transition-colors motion-reduce:transition-none disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400 shrink-0"
         >
           {saving ? (
-            <Loader2 className="w-4 h-4 animate-spin" />
+            <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none shrink-0" />
           ) : (
-            <Save className="w-4 h-4" />
+            <Save className="w-4 h-4 shrink-0" />
           )}
           <span>
             {isOnboarding

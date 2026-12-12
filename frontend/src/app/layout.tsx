@@ -14,7 +14,9 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className="dark">
+    // Suppress the root attribute mismatch caused by an externally injected
+    // browser/runtime attribute before React hydrates the document.
+    <html lang="en" className="dark" suppressHydrationWarning>
       <body className="min-h-screen bg-obsidian text-slate-100 antialiased">
         <AuthProvider>{children}</AuthProvider>
       </body>

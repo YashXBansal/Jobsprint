@@ -25,12 +25,12 @@ export default function ProfilePage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-100">
+    <div className="space-y-5 sm:space-y-6 min-w-0 w-full max-w-full">
+      <div className="min-w-0">
+        <h1 className="text-lg sm:text-xl font-semibold text-slate-100 break-words">
           Candidate Profile — Source of Truth
         </h1>
-        <p className="text-xs text-slate-400 mt-0.5">
+        <p className="text-xs text-slate-400 mt-1 leading-relaxed">
           All AI matching, tailored resumes, and application answers draw
           strictly from these verified records.
         </p>
