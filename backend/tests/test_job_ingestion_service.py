@@ -23,13 +23,19 @@ from app.schemas.job import JobIngestRequest, JobIngestResponse
 from app.services.connectors.base import ConnectorError, ConnectorSourceConfig, RawJobPosting
 from app.services.job_ingestion_service import (
     AtsRetrievalError,
+    CONTENT_HASH_VERSION,
     IngestionPersistenceError,
     JobIngestionService,
     MissingCompanyNameError,
     PostingIdentityConflictError,
     PostingNormalizationError,
+    _PreparedIngestion,
+    _build_normalized_snapshot,
+    _compute_content_hash,
     _json_safe,
 )
+from app.services.entry_level_classifier import EntryLevelClassifier
+from app.services.job_normalizer import JobNormalizer
 from app.services.job_url_resolver import ResolvedJobUrl
 
 
@@ -1955,3 +1961,261 @@ def test_service_rollback_leaves_no_partial_records_on_generic_persistence_failu
     assert db_session.execute(select(JobSourcePostingLocation)).scalars().all() == []
     assert db_session.execute(select(JobSourcePostingRemoteEligibility)).scalars().all() == []
 
+
+def test_greenhouse_html_only_ingestion_derives_and_persists_description_text(db_session):
+    factory = _fresh_session_factory(db_session)
+    gh_html = (
+        "&lt;div class=&quot;content-intro&quot;&gt;"
+        "&lt;h3&gt;Role Overview&lt;/h3&gt;"
+        "&lt;p&gt;Build reliable backend APIs.&lt;/p&gt;"
+        "&lt;ul&gt;&lt;li&gt;0-2 years experience&lt;/li&gt;&lt;/ul&gt;"
+        "&lt;/div&gt;"
+    )
+    raw = RawJobPosting(
+        external_job_id="901",
+        title="Junior Backend Engineer",
+        source_url="https://boards.greenhouse.io/acme/jobs/901",
+        apply_url=None,
+        location_raw="New York, NY",
+        description_html=gh_html,
+        description_text=None,
+        published_at=datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc),
+        employment_type_raw="full_time",
+        workplace_type_raw="hybrid",
+        raw_payload={"id": 901, "content": gh_html},
+    )
+    resolved = _resolved_url(
+        provider="greenhouse",
+        board_token="acme",
+        api_region="global",
+        external_job_id="901",
+        url_path_identifier="901",
+        canonical_posting_url="https://boards.greenhouse.io/acme/jobs/901",
+    )
+    service = JobIngestionService(
+        factory,
+        url_resolver=lambda _u: resolved,
+        connector_factory=lambda _p, _r: _FakeConnector(
+            posting=raw, board_metadata={"name": "Acme Corp", "raw_payload": {}}
+        ),
+        normalizer=JobNormalizer(),
+        classifier=EntryLevelClassifier(),
+    )
+
+    resp = service.ingest(JobIngestRequest(url="https://boards.greenhouse.io/acme/jobs/901"))
+    db_session.expire_all()
+
+    job_row = db_session.get(Job, resp.job.id)
+    posting_row = db_session.get(JobSourcePosting, resp.posting.id)
+    assert job_row is not None and posting_row is not None
+    assert posting_row.apply_url is None
+    assert job_row.description_html == gh_html
+    assert job_row.description_text == (
+        "Role Overview\n\nBuild reliable backend APIs.\n\n- 0-2 years experience"
+    )
+    assert posting_row.normalized_snapshot["description_text"] == job_row.description_text
+    assert posting_row.content_hash_version == CONTENT_HASH_VERSION
+
+
+def test_description_persistence_protection_against_script_style_and_empty_updates(db_session):
+    factory = _fresh_session_factory(db_session)
+    canonical = "https://boards.greenhouse.io/acme/jobs/902"
+    initial_html = "<h3>About the Role</h3><p>Initial comprehensive job description.</p>"
+    connector = _FakeConnector(
+        posting=RawJobPosting(
+            external_job_id="902",
+            title="Junior Platform Engineer",
+            source_url=canonical,
+            apply_url=None,
+            location_raw="Bengaluru, India",
+            description_html=initial_html,
+            description_text=None,
+            raw_payload={"id": 902, "content": initial_html},
+        ),
+        board_metadata={"name": "Acme Corp", "raw_payload": {}},
+    )
+    resolved = _resolved_url(
+        provider="greenhouse",
+        board_token="acme",
+        api_region="global",
+        external_job_id="902",
+        url_path_identifier="902",
+        canonical_posting_url=canonical,
+    )
+    service = JobIngestionService(
+        factory,
+        url_resolver=lambda _u: resolved,
+        connector_factory=lambda _p, _r: connector,
+        normalizer=JobNormalizer(),
+        classifier=EntryLevelClassifier(),
+    )
+
+    first = service.ingest(JobIngestRequest(url=canonical))
+    db_session.expire_all()
+    job_row = db_session.get(Job, first.job.id)
+    posting_row = db_session.get(JobSourcePosting, first.posting.id)
+    assert job_row is not None and posting_row is not None
+
+    original_job_id = job_row.id
+    original_posting_id = posting_row.id
+    original_dedupe_key = job_row.dedupe_key
+    original_first_seen = posting_row.first_seen_at
+    initial_hash = posting_row.content_hash
+    expected_initial_text = "About the Role\n\nInitial comprehensive job description."
+    assert job_row.description_html == initial_html
+    assert job_row.description_text == expected_initial_text
+
+    # 1. Incoming <script>...</script> HTML must not overwrite valid existing HTML or text
+    connector._posting = RawJobPosting(
+        external_job_id="902",
+        title="Junior Platform Engineer",
+        source_url=canonical,
+        apply_url=None,
+        location_raw="Bengaluru, India",
+        description_html="<script>window.__DATA__ = { secret: 1 };</script>",
+        description_text=None,
+        raw_payload={"id": 902, "content": "<script>window.__DATA__ = { secret: 1 };</script>"},
+    )
+    service.ingest(JobIngestRequest(url=canonical))
+    db_session.expire_all()
+    job_after_script = db_session.get(Job, original_job_id)
+    assert job_after_script is not None
+    assert job_after_script.description_html == initial_html
+    assert job_after_script.description_text == expected_initial_text
+
+    # 2. Incoming <style>...</style> HTML must not overwrite valid existing HTML or text
+    connector._posting = RawJobPosting(
+        external_job_id="902",
+        title="Junior Platform Engineer",
+        source_url=canonical,
+        apply_url=None,
+        location_raw="Bengaluru, India",
+        description_html="<style>.hidden-banner { display: none; }</style>",
+        description_text=None,
+        raw_payload={"id": 902, "content": "<style>.hidden-banner { display: none; }</style>"},
+    )
+    service.ingest(JobIngestRequest(url=canonical))
+    db_session.expire_all()
+    job_after_style = db_session.get(Job, original_job_id)
+    assert job_after_style is not None
+    assert job_after_style.description_html == initial_html
+    assert job_after_style.description_text == expected_initial_text
+
+    # 3. Incoming null, empty, and whitespace-only descriptions remain non-destructive on Job,
+    # while normalized_snapshot and content_hash reflect the latest upstream fetch payload
+    for empty_html, empty_text in [(None, None), ("", ""), ("   \n\t  ", "   \n  ")]:
+        connector._posting = RawJobPosting(
+            external_job_id="902",
+            title="Junior Platform Engineer",
+            source_url=canonical,
+            apply_url=None,
+            location_raw="Bengaluru, India",
+            description_html=empty_html,
+            description_text=empty_text,
+            raw_payload={"id": 902, "content": empty_html},
+        )
+        service.ingest(JobIngestRequest(url=canonical))
+        db_session.expire_all()
+
+        job_after_empty = db_session.get(Job, original_job_id)
+        posting_after_empty = db_session.get(JobSourcePosting, original_posting_id)
+        assert job_after_empty is not None and posting_after_empty is not None
+        assert job_after_empty.description_html == initial_html
+        assert job_after_empty.description_text == expected_initial_text
+        assert posting_after_empty.normalized_snapshot["description_text"] is None
+        assert posting_after_empty.normalized_snapshot["description_html"] == empty_html
+        assert posting_after_empty.content_hash != initial_hash
+
+    # 4. Incoming valid readable HTML updates existing HTML, plain text, snapshot, and hash in place
+    updated_html = "<h3>Updated Scope</h3><p>Design distributed job ingestion services.</p>"
+    connector._posting = RawJobPosting(
+        external_job_id="902",
+        title="Junior Platform Engineer",
+        source_url=canonical,
+        apply_url=None,
+        location_raw="Bengaluru, India",
+        description_html=updated_html,
+        description_text=None,
+        raw_payload={"id": 902, "content": updated_html},
+    )
+    service.ingest(JobIngestRequest(url=canonical))
+    db_session.expire_all()
+
+    job_updated = db_session.get(Job, original_job_id)
+    posting_updated = db_session.get(JobSourcePosting, original_posting_id)
+    assert job_updated is not None and posting_updated is not None
+    assert job_updated.id == original_job_id
+    assert posting_updated.id == original_posting_id
+    assert job_updated.dedupe_key == original_dedupe_key
+    assert posting_updated.first_seen_at == original_first_seen
+    assert job_updated.description_html == updated_html
+    assert job_updated.description_text == "Updated Scope\n\nDesign distributed job ingestion services."
+    assert posting_updated.normalized_snapshot["description_text"] == job_updated.description_text
+
+
+def test_apply_normalized_to_job_directly_with_prepared_ingestion(db_session):
+    factory = _fresh_session_factory(db_session)
+    service = JobIngestionService(
+        factory,
+        normalizer=JobNormalizer(),
+        classifier=EntryLevelClassifier(),
+    )
+    job = _seed_job(
+        db_session,
+        company_name="Acme Corp",
+        title="Backend Engineer",
+        dedupe_key="acme corp|backend engineer|unknown",
+    )
+    job.description_html = "<p>Known good HTML</p>"
+    job.description_text = "Known good HTML"
+    db_session.flush()
+
+    config = ConnectorSourceConfig(
+        ats_provider="greenhouse",
+        company_name="Acme Corp",
+        board_identifier="acme",
+    )
+    resolved = _resolved_url(
+        provider="greenhouse",
+        board_token="acme",
+        external_job_id="903",
+        canonical_posting_url="https://boards.greenhouse.io/acme/jobs/903",
+    )
+    bad_raw = RawJobPosting(
+        external_job_id="903",
+        title="Backend Engineer",
+        source_url="https://boards.greenhouse.io/acme/jobs/903",
+        description_html="<script>alert(1)</script>",
+        description_text="   ",
+    )
+    bad_norm = JobNormalizer.normalize(bad_raw, config)
+    bad_cls = EntryLevelClassifier().classify(bad_norm)
+    snapshot = _build_normalized_snapshot(
+        normalized=bad_norm,
+        canonical_url=resolved.canonical_posting_url,
+        company_name="Acme Corp",
+        external_job_id="903",
+        dedupe_key=bad_norm.dedupe_key,
+        classification_label=bad_cls.classification,
+        classification_reason=bad_cls.reason,
+        classification_confidence=Decimal(str(bad_cls.confidence)),
+    )
+    prepared = _PreparedIngestion(
+        resolved=resolved,
+        raw_posting=bad_raw,
+        normalized=bad_norm,
+        classification=bad_cls,
+        source_config=config,
+        company_name="Acme Corp",
+        api_region="global",
+        canonical_url=resolved.canonical_posting_url,
+        external_job_id="903",
+        dedupe_key=bad_norm.dedupe_key,
+        content_hash=_compute_content_hash(snapshot),
+        normalized_snapshot=snapshot,
+        fetched_at=datetime.now(timezone.utc),
+    )
+
+    service._apply_normalized_to_job(job, prepared)
+    assert job.description_html == "<p>Known good HTML</p>"
+    assert job.description_text == "Known good HTML"

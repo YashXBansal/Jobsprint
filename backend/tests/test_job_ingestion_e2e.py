@@ -29,6 +29,7 @@ from app.services.entry_level_classifier import EntryLevelClassifier
 from app.services.job_ingestion_service import (
     JobIngestionService,
     MAX_CONCURRENCY_RETRIES,
+    _compute_content_hash,
 )
 from app.services.job_normalizer import JobNormalizer
 from app.services.job_url_resolver import resolve_job_url
@@ -744,3 +745,129 @@ def test_e2e_identity_conflict_returns_409(client: TestClient, db_session: Sessi
     assert by_ext["607"].id == posting_b.id
     assert by_ext["607"].job_id == job_b.id
     assert by_ext["607"].canonical_url == submitted_canonical_url
+
+
+def test_e2e_greenhouse_description_extraction_backfill_and_non_destructive_updates(
+    client: TestClient,
+    db_session: Session,
+):
+    headers = _register_and_auth_headers(client, f"e2e.gh.desc.{uuid4().hex[:6]}@example.com")
+    client.cookies.clear()
+
+    current_content: dict[str, Any] = {
+        "content": (
+            "&amp;lt;div class=&amp;quot;content-intro&amp;quot;&amp;gt;"
+            "&amp;lt;h2&amp;gt;About the Team&amp;lt;/h2&amp;gt;"
+            "&amp;lt;p&amp;gt;We build developer infrastructure &amp;amp;amp; APIs.&amp;lt;/p&amp;gt;"
+            "&amp;lt;ul&amp;gt;"
+            "&amp;lt;li&amp;gt;0-2 years of Python experience&amp;lt;/li&amp;gt;"
+            "&amp;lt;li&amp;gt;Familiarity with PostgreSQL&amp;lt;/li&amp;gt;"
+            "&amp;lt;/ul&amp;gt;"
+            "&amp;lt;/div&amp;gt;"
+        )
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/boards/acme/jobs/701"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": 701,
+                    "internal_job_id": 9701,
+                    "title": "Junior Software Engineer",
+                    "absolute_url": "https://boards.greenhouse.io/acme/jobs/701",
+                    "location": {"name": "Remote - US"},
+                    "content": current_content["content"],
+                    "requisition_id": "GH-701",
+                },
+            )
+        if request.url.path == "/v1/boards/acme":
+            return httpx.Response(200, json={"name": "Acme Corp"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    expected_description_text = (
+        "About the Team\n\n"
+        "We build developer infrastructure & APIs.\n\n"
+        "- 0-2 years of Python experience\n"
+        "- Familiarity with PostgreSQL"
+    )
+
+    with _override_ingestion_service(db_session, httpx.MockTransport(handler)):
+        # 1. Initial Greenhouse ingestion extracts and persists description_text
+        first = client.post(
+            "/api/v1/jobs/manual",
+            headers=headers,
+            json={"url": "https://boards.greenhouse.io/acme/jobs/701"},
+        )
+        assert first.status_code == 201
+        first_body = first.json()
+        assert first_body["created"] is True
+        assert first_body["posting"]["apply_url"] is None
+        assert first_body["job"]["description_text"] == expected_description_text
+
+        job_id = first_body["job"]["id"]
+        detail = client.get(f"/api/v1/jobs/{job_id}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["job"]["description_text"] == expected_description_text
+
+        db_session.expire_all()
+        job_row = db_session.execute(select(Job)).scalar_one()
+        posting_row = db_session.execute(select(JobSourcePosting)).scalar_one()
+        original_job_id = job_row.id
+        original_posting_id = posting_row.id
+        original_dedupe_key = job_row.dedupe_key
+        original_first_seen = posting_row.first_seen_at
+
+        # 2. Simulate legacy persisted Greenhouse row where description_text was NULL
+        job_row.description_text = None
+        legacy_snapshot = dict(posting_row.normalized_snapshot)
+        legacy_snapshot["description_text"] = None
+        posting_row.normalized_snapshot = legacy_snapshot
+        legacy_hash = _compute_content_hash(legacy_snapshot)
+        posting_row.content_hash = legacy_hash
+        db_session.commit()
+
+        # 3. Re-ingest same posting -> recovers description_text, snapshot, and content_hash in place
+        second = client.post(
+            "/api/v1/jobs/manual",
+            headers=headers,
+            json={"url": "https://boards.greenhouse.io/acme/jobs/701"},
+        )
+        assert second.status_code == 200
+        assert second.json()["created"] is False
+        assert second.json()["job"]["description_text"] == expected_description_text
+
+        db_session.expire_all()
+        assert len(db_session.execute(select(Job)).scalars().all()) == 1
+        assert len(db_session.execute(select(JobSourcePosting)).scalars().all()) == 1
+
+        recovered_job = db_session.execute(select(Job)).scalar_one()
+        recovered_posting = db_session.execute(select(JobSourcePosting)).scalar_one()
+        assert recovered_job.id == original_job_id
+        assert recovered_posting.id == original_posting_id
+        assert recovered_job.dedupe_key == original_dedupe_key
+        assert recovered_posting.first_seen_at == original_first_seen
+        assert recovered_job.description_text == expected_description_text
+        assert (
+            recovered_posting.normalized_snapshot["description_text"]
+            == expected_description_text
+        )
+        assert recovered_posting.content_hash != legacy_hash
+
+        # 4. Upstream returns empty content -> snapshot reflects upstream, Job retains last known-good description
+        current_content["content"] = None
+        third = client.post(
+            "/api/v1/jobs/manual",
+            headers=headers,
+            json={"url": "https://boards.greenhouse.io/acme/jobs/701"},
+        )
+        assert third.status_code == 200
+        assert third.json()["job"]["description_text"] == expected_description_text
+
+        db_session.expire_all()
+        protected_job = db_session.execute(select(Job)).scalar_one()
+        protected_posting = db_session.execute(select(JobSourcePosting)).scalar_one()
+        assert protected_job.id == original_job_id
+        assert protected_job.description_text == expected_description_text
+        assert protected_job.description_html is not None
+        assert protected_posting.normalized_snapshot["description_text"] is None

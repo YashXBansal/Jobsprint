@@ -1,13 +1,385 @@
-import re
-import unicodedata
 import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Optional, Dict, Any, Tuple
+import html
+from html.parser import HTMLParser
+import re
+from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
 from urllib.parse import urlparse, urlunparse
 
-from app.services.connectors.base import RawJobPosting, ConnectorSourceConfig
+from app.services.connectors.base import ConnectorSourceConfig, RawJobPosting
+
+
+_MAX_ENTITY_UNESCAPE_PASSES = 2
+
+_IGNORED_HTML_TAGS = frozenset({"script", "style", "noscript", "template"})
+_HEADING_HTML_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_BLOCK_HTML_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "aside",
+        "main",
+        "blockquote",
+        "pre",
+        "figure",
+        "figcaption",
+        "address",
+        "dl",
+        "dt",
+        "dd",
+        "hr",
+        "caption",
+    }
+)
+
+_REAL_HTML_TAG_RE = re.compile(
+    r"<(?:!DOCTYPE|/?[a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?/?>",
+    re.IGNORECASE,
+)
+_AMP_LAYER = r"(?:amp;|#0*38;|#x0*26;)"
+_ESCAPED_LT = rf"&{_AMP_LAYER}{{0,2}}(?:lt;|#0*60;|#x0*3c;)"
+_ESCAPED_GT = rf"&{_AMP_LAYER}{{0,2}}(?:gt;|#0*62;|#x0*3e;)"
+_ESCAPED_HTML_TAG_RE = re.compile(
+    rf"{_ESCAPED_LT}/?[a-zA-Z][a-zA-Z0-9-]*(?:(?:\s+[^<>]{{0,500}}?)?|/?){_ESCAPED_GT}",
+    re.IGNORECASE,
+)
+
+_SOURCE_LINE_WS_RE = re.compile(r"[\r\n\t]+")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_HORIZONTAL_WS_RE = re.compile(r"[ \t\f\v]+")
+_EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
+
+
+def _decode_entity_escaped_html(raw_html: str) -> str:
+    """
+    Bounded unescape pass (at most 2 passes) for payloads where HTML markup
+    itself is entity-encoded (single, double, numeric, hex, or triple-layered),
+    while refusing to decode escaped entities inside strings that already contain
+    real HTML tags.
+    """
+    current = raw_html
+    for _ in range(_MAX_ENTITY_UNESCAPE_PASSES):
+        if _REAL_HTML_TAG_RE.search(current):
+            break
+        if not _ESCAPED_HTML_TAG_RE.search(current):
+            break
+        decoded = html.unescape(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
+class _DescriptionHTMLToTextParser(HTMLParser):
+    """
+    Standard-library HTML-to-plain-text converter that preserves paragraph,
+    heading, list, line-break, and table boundaries while ignoring non-content tags.
+
+    Structural newlines are deferred until the next content token is emitted.
+    This lets the next element choose the correct boundary: paragraphs need two
+    newlines, while adjacent list items and table rows need one.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: List[str] = []
+        self._ignored_stack: List[str] = []
+        self._list_stack: List[Dict[str, Any]] = []
+        self._orphan_item: Optional[Dict[str, Any]] = None
+        self._table_stack: List[bool] = []
+        self._pre_depth: int = 0
+        self._row_has_cell: bool = False
+        self._li_leading: bool = False
+        self._pending_newlines: Optional[int] = None
+        self._trailing_newlines: int = 0
+
+    def _append_raw(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._parts.append(chunk)
+        if chunk.endswith("\n"):
+            self._trailing_newlines = len(chunk) - len(chunk.rstrip("\n"))
+        else:
+            self._trailing_newlines = 0
+
+    def _flush_pending(self) -> None:
+        if self._pending_newlines is None:
+            return
+        needed = max(0, self._pending_newlines - self._trailing_newlines)
+        if needed:
+            self._append_raw("\n" * needed)
+        self._pending_newlines = None
+
+    def _emit(self, chunk: str) -> None:
+        if not chunk:
+            return
+        if self._pending_newlines is not None:
+            # Ignore source-formatting whitespace at a structural boundary.
+            # Preserve whitespace inside <pre>, where it is meaningful.
+            if chunk.strip() or self._pre_depth > 0:
+                self._flush_pending()
+            else:
+                return
+        self._append_raw(chunk)
+
+    def _request_newlines(self, count: int) -> None:
+        # Replace an uncommitted structural boundary with the separator required
+        # by the next element (e.g. sibling <li> overrides a paragraph's 2).
+        self._pending_newlines = max(0, count)
+
+    def _emit_br(self) -> None:
+        # Explicit <br> elements are content, not deduplicated structural edges.
+        self._flush_pending()
+        self._li_leading = False
+        self._append_raw("\n")
+
+    def _current_item(self) -> Optional[Dict[str, Any]]:
+        for context in reversed(self._list_stack):
+            if context["item"] is not None:
+                return context["item"]
+        return self._orphan_item
+
+    def _new_item_state(self) -> Dict[str, Any]:
+        return {
+            "block_depth": 0,
+            "block_count": 0,
+            "has_content": False,
+        }
+
+    def _start_block(self) -> None:
+        item = self._current_item()
+        if item is None:
+            if not self._li_leading:
+                self._request_newlines(2)
+            return
+
+        if item["block_depth"] == 0:
+            # The first block follows the list marker. Later top-level blocks
+            # inside the same item are separate paragraphs/sections.
+            if item["block_count"] > 0 or item["has_content"]:
+                self._request_newlines(2)
+            item["block_count"] += 1
+        item["block_depth"] += 1
+
+    def _end_block(self) -> None:
+        item = self._current_item()
+        if item is not None and item["block_depth"] > 0:
+            item["block_depth"] -= 1
+            if item["block_depth"] == 0:
+                self._request_newlines(2)
+        elif item is None:
+            self._request_newlines(2)
+        self._li_leading = False
+
+    def _open_list_item(self) -> None:
+        if self._list_stack:
+            context = self._list_stack[-1]
+            has_previous = context["has_items"] or context["item"] is not None
+
+            if context["item"] is not None:
+                # HTMLParser does not synthesize </li> before a sibling <li>.
+                # The active item belongs to this list, so close it implicitly.
+                context["item"] = None
+
+            if has_previous:
+                self._request_newlines(1)
+            elif self._pending_newlines is None:
+                # Preserve an existing list-opening boundary (2 at top level,
+                # 1 for a nested list); otherwise begin the first item cleanly.
+                self._request_newlines(1)
+
+            context["count"] += 1
+            context["has_items"] = True
+            context["item"] = self._new_item_state()
+            bullet = f"{context['count']}. " if context["tag"] == "ol" else "- "
+            indent = "  " * max(0, len(self._list_stack) - 1)
+        else:
+            if self._orphan_item is not None:
+                self._request_newlines(1)
+            elif self._pending_newlines is None:
+                self._request_newlines(1)
+            self._orphan_item = self._new_item_state()
+            bullet = "- "
+            indent = ""
+
+        self._emit(f"{indent}{bullet}")
+        self._li_leading = True
+
+    def _close_list_item(self) -> None:
+        # Close the nearest still-open item. Parent items remain open while a
+        # nested list is on the stack and resume when that nested list closes.
+        for context in reversed(self._list_stack):
+            if context["item"] is not None:
+                context["item"] = None
+                self._li_leading = False
+                return
+        if self._orphan_item is not None:
+            self._orphan_item = None
+        self._li_leading = False
+
+    def _close_list(self, tag_lower: str) -> None:
+        matching_index = None
+        for index in range(len(self._list_stack) - 1, -1, -1):
+            if self._list_stack[index]["tag"] == tag_lower:
+                matching_index = index
+                break
+
+        if matching_index is not None:
+            # Drop this list and any malformed descendants. The parent list's
+            # item context is outside the slice and therefore remains active.
+            del self._list_stack[matching_index:]
+
+        self._li_leading = False
+        self._request_newlines(1 if self._list_stack else 2)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _IGNORED_HTML_TAGS:
+            self._ignored_stack.append(tag_lower)
+            return
+        if self._ignored_stack:
+            return
+
+        if tag_lower == "pre":
+            self._pre_depth += 1
+            self._start_block()
+        elif tag_lower == "br":
+            self._emit_br()
+        elif tag_lower in ("ul", "ol"):
+            self._li_leading = False
+            self._request_newlines(1 if self._list_stack else 2)
+            self._list_stack.append(
+                {"tag": tag_lower, "count": 0, "item": None, "has_items": False}
+            )
+        elif tag_lower == "li":
+            self._open_list_item()
+        elif tag_lower == "table":
+            self._start_block()
+            self._table_stack.append(False)
+        elif tag_lower == "tr":
+            self._li_leading = False
+            self._row_has_cell = False
+            if self._table_stack and not self._table_stack[-1]:
+                # Retain the table's opening boundary for its first row.
+                self._table_stack[-1] = True
+                if self._pending_newlines is None:
+                    self._request_newlines(1)
+            else:
+                self._request_newlines(1)
+        elif tag_lower in ("td", "th"):
+            self._li_leading = False
+            if self._row_has_cell:
+                self._emit(" | ")
+            self._row_has_cell = True
+        elif tag_lower == "hr":
+            self._li_leading = False
+            self._request_newlines(1 if self._current_item() is not None else 2)
+        elif tag_lower in _HEADING_HTML_TAGS or tag_lower in _BLOCK_HTML_TAGS:
+            self._start_block()
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _IGNORED_HTML_TAGS or self._ignored_stack:
+            return
+        if tag_lower == "br":
+            self._emit_br()
+        elif tag_lower == "hr":
+            self._li_leading = False
+            self._request_newlines(1 if self._current_item() is not None else 2)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if self._ignored_stack:
+            if tag_lower in self._ignored_stack:
+                while self._ignored_stack:
+                    popped = self._ignored_stack.pop()
+                    if popped == tag_lower:
+                        break
+            return
+
+        if tag_lower == "pre":
+            if self._pre_depth > 0:
+                self._pre_depth -= 1
+            self._end_block()
+        elif tag_lower in ("ul", "ol"):
+            self._close_list(tag_lower)
+        elif tag_lower == "li":
+            self._close_list_item()
+        elif tag_lower == "table":
+            if self._table_stack:
+                self._table_stack.pop()
+            self._end_block()
+        elif tag_lower == "tr":
+            self._li_leading = False
+        elif tag_lower in _HEADING_HTML_TAGS or tag_lower in _BLOCK_HTML_TAGS:
+            self._end_block()
+
+    def handle_data(self, data: str) -> None:
+        if self._ignored_stack or not data:
+            return
+        text_chunk = data if self._pre_depth > 0 else _SOURCE_LINE_WS_RE.sub(" ", data)
+        if text_chunk.strip():
+            item = self._current_item()
+            if item is not None:
+                item["has_content"] = True
+            if self._li_leading:
+                self._li_leading = False
+        self._emit(text_chunk)
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
+def _normalize_extracted_text(raw_text: str) -> Optional[str]:
+    if not raw_text:
+        return None
+
+    cleaned = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = cleaned.replace("\u00a0", " ").replace("\u2007", " ").replace("\u202f", " ")
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+
+    normalized_lines: List[str] = []
+    for line in cleaned.split("\n"):
+        stripped_end = line.rstrip(" \t\f\v")
+        if not stripped_end.strip():
+            normalized_lines.append("")
+            continue
+        leading_spaces = len(stripped_end) - len(stripped_end.lstrip(" "))
+        indent = " " * min(leading_spaces, 8) if leading_spaces >= 2 else ""
+        content = _HORIZONTAL_WS_RE.sub(" ", stripped_end.strip())
+        normalized_lines.append(f"{indent}{content}")
+
+    joined = "\n".join(normalized_lines)
+    joined = _EXCESS_NEWLINES_RE.sub("\n\n", joined).strip("\n")
+    return joined if joined else None
+
+
+def html_to_plain_text(html_content: Optional[str]) -> Optional[str]:
+    """
+    Convert HTML job description markup into readable, structured plain text.
+    Returns None when the input contains no meaningful readable content or cannot
+    be safely parsed.
+    """
+    if not isinstance(html_content, str) or not html_content.strip():
+        return None
+
+    decoded = _decode_entity_escaped_html(html_content)
+    parser = _DescriptionHTMLToTextParser()
+    try:
+        parser.feed(decoded)
+        parser.close()
+        raw_extracted = parser.get_text()
+    except Exception:
+        return None
+
+    return _normalize_extracted_text(raw_extracted)
 
 
 class NormalizationError(Exception):
@@ -91,7 +463,7 @@ class JobNormalizer:
         cleaned = url.strip()
         if not cleaned.lower().startswith(("http://", "https://")):
             raise NormalizationError(f"Invalid absolute URL: {cleaned}")
-        
+
         try:
             parsed = urlparse(cleaned)
             scheme = parsed.scheme.lower()
@@ -164,7 +536,7 @@ class JobNormalizer:
         source_url = raw.source_url.strip() if raw.source_url and isinstance(raw.source_url, str) else ""
         if not source_url:
             raise NormalizationError("RawJobPosting must provide a valid source_url.")
-        
+
         canonical_url = cls.normalize_canonical_url(source_url)
         apply_url = cls.normalize_apply_url(raw.apply_url)
 
@@ -182,7 +554,13 @@ class JobNormalizer:
             workplace_type = cls.WORKPLACE_TYPE_MAP.get(work_key, None)
 
         description_html = raw.description_html if isinstance(raw.description_html, str) else None
-        description_text = raw.description_text if isinstance(raw.description_text, str) else None
+        raw_description_text = raw.description_text if isinstance(raw.description_text, str) else None
+        if raw_description_text is not None and raw_description_text.strip():
+            description_text = raw_description_text
+        elif description_html is not None and description_html.strip():
+            description_text = html_to_plain_text(description_html)
+        else:
+            description_text = None
 
         # Published timestamp handling
         published_at = None

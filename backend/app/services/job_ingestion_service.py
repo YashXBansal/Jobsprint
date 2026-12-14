@@ -37,7 +37,7 @@ from app.services.connectors.base import (
 from app.services.connectors.greenhouse import GreenhouseConnector
 from app.services.connectors.lever import LeverConnector
 from app.services.entry_level_classifier import EntryLevelClassifier
-from app.services.job_normalizer import JobNormalizer
+from app.services.job_normalizer import JobNormalizer, html_to_plain_text
 from app.services.job_url_resolver import ResolvedJobUrl, resolve_job_url
 
 MAX_CONCURRENCY_RETRIES = 2
@@ -98,6 +98,14 @@ class _PreparedIngestion:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _has_meaningful_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _has_meaningful_html(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and html_to_plain_text(value) is not None
 
 
 def _clean_optional_str(value: Any) -> Optional[str]:
@@ -1092,8 +1100,12 @@ class JobIngestionService:
         job.title = title
         job.normalized_title = normalized_title
         job.company_name = prepared.company_name
-        job.description_text = getattr(norm, "description_text", None)
-        job.description_html = getattr(norm, "description_html", None)
+        incoming_description_text = getattr(norm, "description_text", None)
+        incoming_description_html = getattr(norm, "description_html", None)
+        if _has_meaningful_text(incoming_description_text):
+            job.description_text = incoming_description_text
+        if _has_meaningful_html(incoming_description_html):
+            job.description_html = incoming_description_html
         job.location_raw = location_raw
         job.location_normalized = location_normalized
         job.employment_type = getattr(norm, "employment_type", None)
