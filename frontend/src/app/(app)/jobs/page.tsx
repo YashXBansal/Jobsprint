@@ -17,17 +17,43 @@ import {
   ChevronLeft,
   ChevronRight,
   RotateCw,
+  RotateCcw,
   Inbox,
+  FilterX,
 } from "lucide-react";
 import { ingestJob, listJobs } from "@/lib/jobs";
 import {
+  AtsProvider,
+  EntryLevelClassification,
   JobIngestRequest,
   JobIngestResponse,
+  JobListParams,
   PaginatedJobsResponse,
 } from "@/types";
 import { JobCard, formatClassificationLabel } from "@/components/jobs/JobCard";
 
 const CATALOGUE_PAGE_SIZE = 20;
+
+type ClassificationFilterValue = "" | EntryLevelClassification;
+type ProviderFilterValue = "" | AtsProvider;
+
+function buildCatalogueParams(
+  page: number,
+  classification: ClassificationFilterValue,
+  provider: ProviderFilterValue,
+): JobListParams {
+  const params: JobListParams = {
+    page,
+    page_size: CATALOGUE_PAGE_SIZE,
+  };
+  if (classification !== "") {
+    params.entry_level_classification = classification;
+  }
+  if (provider !== "") {
+    params.ats_provider = provider;
+  }
+  return params;
+}
 
 function formatProviderLabel(provider: string): string {
   switch (provider) {
@@ -96,6 +122,14 @@ export default function JobsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<JobIngestResponse | null>(null);
 
+  const [classificationFilter, setClassificationFilter] =
+    useState<ClassificationFilterValue>("");
+  const [providerFilter, setProviderFilter] = useState<ProviderFilterValue>("");
+
+  const latestClassificationRef =
+    useRef<ClassificationFilterValue>(classificationFilter);
+  const latestProviderRef = useRef<ProviderFilterValue>(providerFilter);
+
   const [catalogue, setCatalogue] = useState<PaginatedJobsResponse | null>(
     null,
   );
@@ -108,7 +142,7 @@ export default function JobsPage() {
     let active = true;
     const requestId = ++catalogueRequestIdRef.current;
 
-    listJobs({ page: 1, page_size: CATALOGUE_PAGE_SIZE })
+    listJobs(buildCatalogueParams(1, "", ""))
       .then((data) => {
         if (!active || requestId !== catalogueRequestIdRef.current) return;
         setCatalogue(data);
@@ -131,7 +165,11 @@ export default function JobsPage() {
     };
   }, []);
 
-  const fetchCataloguePage = async (targetPage: number) => {
+  const fetchCataloguePage = async (
+    targetPage: number,
+    classification: ClassificationFilterValue = latestClassificationRef.current,
+    provider: ProviderFilterValue = latestProviderRef.current,
+  ) => {
     const safePage = Math.max(1, Math.floor(targetPage));
     const requestId = ++catalogueRequestIdRef.current;
 
@@ -140,13 +178,13 @@ export default function JobsPage() {
     setCatalogueError(null);
 
     try {
-      const data = await listJobs({
-        page: safePage,
-        page_size: CATALOGUE_PAGE_SIZE,
-      });
+      const data = await listJobs(
+        buildCatalogueParams(safePage, classification, provider),
+      );
       if (requestId !== catalogueRequestIdRef.current) return;
       setCatalogue(data);
       setRequestedPage(data.page);
+      setCatalogueError(null);
     } catch (err: unknown) {
       if (requestId !== catalogueRequestIdRef.current) return;
       setCatalogueError(
@@ -157,6 +195,30 @@ export default function JobsPage() {
         setCatalogueLoading(false);
       }
     }
+  };
+
+  const handleClassificationChange = (
+    e: React.ChangeEvent<HTMLSelectElement>,
+  ) => {
+    const nextClassification = e.target.value as ClassificationFilterValue;
+    latestClassificationRef.current = nextClassification;
+    setClassificationFilter(nextClassification);
+    void fetchCataloguePage(1, nextClassification, latestProviderRef.current);
+  };
+
+  const handleProviderChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const nextProvider = e.target.value as ProviderFilterValue;
+    latestProviderRef.current = nextProvider;
+    setProviderFilter(nextProvider);
+    void fetchCataloguePage(1, latestClassificationRef.current, nextProvider);
+  };
+
+  const handleResetFilters = () => {
+    latestClassificationRef.current = "";
+    latestProviderRef.current = "";
+    setClassificationFilter("");
+    setProviderFilter("");
+    void fetchCataloguePage(1, "", "");
   };
 
   const handleUrlChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -198,7 +260,11 @@ export default function JobsPage() {
       setResult(response);
       setUrlInput(trimmedUrl);
       setCompanyNameInput(trimmedCompany);
-      void fetchCataloguePage(1);
+      void fetchCataloguePage(
+        1,
+        latestClassificationRef.current,
+        latestProviderRef.current,
+      );
     } catch (err: unknown) {
       setResult(null);
       setSubmitError(
@@ -225,6 +291,8 @@ export default function JobsPage() {
   const descriptionDisplay = result?.job.description_text?.trim() || null;
   const externalPostingUrl = result ? getExternalPostingUrl(result) : null;
 
+  const hasActiveFilters = classificationFilter !== "" || providerFilter !== "";
+
   const items = catalogue?.items ?? [];
   const totalJobs = catalogue?.total ?? 0;
   const currentPage = catalogue?.page ?? requestedPage;
@@ -236,7 +304,14 @@ export default function JobsPage() {
     !catalogueLoading &&
     !catalogueError &&
     catalogue !== null &&
-    totalJobs === 0;
+    totalJobs === 0 &&
+    !hasActiveFilters;
+  const isNoMatchingJobs =
+    !catalogueLoading &&
+    !catalogueError &&
+    catalogue !== null &&
+    totalJobs === 0 &&
+    hasActiveFilters;
   const isOutOfRangePage =
     !catalogueLoading &&
     !catalogueError &&
@@ -510,11 +585,75 @@ export default function JobsPage() {
               first.
             </p>
           </div>
-          {catalogue !== null && !catalogueError && (
+          {!catalogueLoading && catalogue !== null && !catalogueError && (
             <div className="text-xs text-slate-400 shrink-0">
-              {totalJobs === 1 ? "1 total job" : `${totalJobs} total jobs`}
+              {hasActiveFilters
+                ? totalJobs === 1
+                  ? "1 matching job"
+                  : `${totalJobs} matching jobs`
+                : totalJobs === 1
+                  ? "1 total job"
+                  : `${totalJobs} total jobs`}
             </div>
           )}
+        </div>
+
+        {/* Catalogue Filters */}
+        <div className="rounded-xl border border-borderSubtle bg-elevated/60 p-3.5 sm:p-4 min-w-0">
+          <div className="flex flex-col md:flex-row md:items-end gap-3 min-w-0">
+            <div className="w-full md:flex-1 min-w-0">
+              <label
+                htmlFor="catalogue-classification-filter"
+                className="block text-xs text-slate-400 mb-1.5"
+              >
+                Classification
+              </label>
+              <select
+                id="catalogue-classification-filter"
+                value={classificationFilter}
+                onChange={handleClassificationChange}
+                className="w-full min-w-0 min-h-[44px] md:min-h-[38px] rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
+              >
+                <option value="">All Classifications</option>
+                <option value="likely_entry_level">Likely Entry Level</option>
+                <option value="not_entry_level">Not Entry Level</option>
+                <option value="unknown">Unknown</option>
+                <option value="needs_review">Needs Review</option>
+              </select>
+            </div>
+
+            <div className="w-full md:flex-1 min-w-0">
+              <label
+                htmlFor="catalogue-provider-filter"
+                className="block text-xs text-slate-400 mb-1.5"
+              >
+                ATS Provider
+              </label>
+              <select
+                id="catalogue-provider-filter"
+                value={providerFilter}
+                onChange={handleProviderChange}
+                className="w-full min-w-0 min-h-[44px] md:min-h-[38px] rounded-lg bg-elevated border border-borderSubtle px-3 py-2 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-ocean-500 focus-visible:ring-2 focus-visible:ring-ocean-500/40"
+              >
+                <option value="">All Providers</option>
+                <option value="greenhouse">Greenhouse</option>
+                <option value="lever">Lever</option>
+                <option value="ashby">Ashby</option>
+              </select>
+            </div>
+
+            <div className="w-full md:w-auto shrink-0">
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                disabled={!hasActiveFilters || catalogueLoading}
+                className="w-full md:w-auto min-h-[44px] md:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface hover:bg-slate-800 border border-borderSubtle text-xs font-medium text-slate-200 transition-colors motion-reduce:transition-none whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-ocean-400 shrink-0" />
+                <span>Reset Filters</span>
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Loading State */}
@@ -578,7 +717,7 @@ export default function JobsPage() {
           </div>
         )}
 
-        {/* Empty Catalogue State (total === 0) */}
+        {/* Empty Catalogue State (unfiltered total === 0) */}
         {isEmptyCatalogue && (
           <div className="rounded-xl border border-borderSubtle bg-elevated p-6 sm:p-8 text-center space-y-2.5">
             <div className="w-10 h-10 rounded-lg bg-ocean-500/10 border border-ocean-500/30 flex items-center justify-center text-ocean-400 mx-auto">
@@ -592,6 +731,33 @@ export default function JobsPage() {
               Use the manual ATS ingestion form above to add a supported
               Greenhouse, Lever, or Ashby posting.
             </p>
+          </div>
+        )}
+
+        {/* No Matching Jobs State (filtered total === 0) */}
+        {isNoMatchingJobs && (
+          <div className="rounded-xl border border-borderSubtle bg-elevated p-6 sm:p-8 text-center space-y-3">
+            <div className="w-10 h-10 rounded-lg bg-ocean-500/10 border border-ocean-500/30 flex items-center justify-center text-ocean-400 mx-auto">
+              <FilterX className="w-5 h-5" />
+            </div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              No Matching Jobs Found
+            </h3>
+            <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+              No jobs in the shared catalogue match the currently selected
+              filters. Adjust your filter selections or reset filters to view
+              all ingested postings.
+            </p>
+            <div>
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                className="w-full md:w-auto min-h-[44px] md:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-ocean-600 hover:bg-ocean-500 text-xs font-medium text-white transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-400"
+              >
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                <span>Reset Filters</span>
+              </button>
+            </div>
           </div>
         )}
 
