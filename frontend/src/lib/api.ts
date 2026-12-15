@@ -1,6 +1,32 @@
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
 
+export type ApiErrorKind = "http" | "network";
+
+/**
+ * Typed API failure. Extends Error so existing `err instanceof Error` and
+ * message-based handling continue to work. Callers that need status/kind can
+ * use `isApiError`.
+ */
+export class ApiError extends Error {
+  readonly status: number | null;
+  readonly kind: ApiErrorKind;
+
+  constructor(
+    message: string,
+    options: { kind: ApiErrorKind; status?: number | null },
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.kind = options.kind;
+    this.status = options.status ?? null;
+  }
+}
+
+export function isApiError(err: unknown): err is ApiError {
+  return err instanceof ApiError;
+}
+
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
   return localStorage.getItem("jobsprint_token");
@@ -90,11 +116,19 @@ export async function apiFetch<T>(
     headers.set("Content-Type", "application/json");
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: "include",
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    throw new ApiError("Unable to reach the server. Please try again.", {
+      kind: "network",
+      status: null,
+    });
+  }
 
   if (!response.ok) {
     const fallbackMessage = `Request failed (${response.status})`;
@@ -110,7 +144,10 @@ export async function apiFetch<T>(
     } catch {
       // ignore json parse errors
     }
-    throw new Error(message);
+    throw new ApiError(message, {
+      kind: "http",
+      status: response.status,
+    });
   }
 
   return response.json() as Promise<T>;

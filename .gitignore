@@ -39,6 +39,4 @@ Thumbs.db
 !/backend/data/geonames/admin2-audit/provenance.json
 
 # Codebase files for LLMs
-/codebase_for_claude.txt
-/codebase_for_gemini.txt
-/frontend_for_claude.txt
+/New-CodebaseContext.ps1
