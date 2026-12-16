@@ -1,0 +1,23 @@
+{
+  "sources": [
+    {
+      "ats_provider": "greenhouse",
+      "company_name": "Example Corp",
+      "board_identifier": "examplecorp",
+      "api_region": "global"
+    },
+    {
+      "ats_provider": "lever",
+      "company_name": "Example EU",
+      "board_identifier": "example-eu",
+      "api_region": "eu",
+      "careers_url": "https://jobs.eu.lever.co/example-eu"
+    },
+    {
+      "ats_provider": "ashby",
+      "company_name": "Example Ashby",
+      "board_identifier": "exampleashby",
+      "api_region": "global"
+    }
+  ]
+}
