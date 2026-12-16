@@ -4,9 +4,9 @@
 **Documentation UI:** `http://localhost:8000/api/v1/docs`
 **OpenAPI schema:** `http://localhost:8000/api/v1/openapi.json`
 **Latest evidenced live schema check:** 10 December 2026
-**Documentation update:** 15 December 2026
+**Documentation update:** 16 December 2026
 
-This specification separates HTTP routes observed in the running FastAPI application's OpenAPI schema from service-layer capabilities, schema/DTO definitions, and frontend consumption. The live OpenAPI schema is authoritative for the registered HTTP contract. The 7 December 2026 route inventory is retained below as a historical record; the Phase 2.2.4 Jobs API routes were confirmed in the running application's `/api/v1/openapi.json` on 10 December 2026. The initial frontend integration milestone (Phase 2.3), the expanded catalogue/dossier milestone (Phase 2.4), and the authentication-resilience update (pushed in `19fd2a2`) did not add or change backend routes. The three Jobs API paths below remain the latest evidenced live Jobs API contract.
+This specification separates HTTP routes observed in the running FastAPI application's OpenAPI schema from service-layer capabilities, schema/DTO definitions, CLI tooling, and frontend consumption. The live OpenAPI schema is authoritative for the registered HTTP contract. The 7 December 2026 route inventory is retained below as a historical record; the three Jobs API routes were confirmed in the running application's `/api/v1/openapi.json` on 10 December 2026. The initial frontend integration (Phase 2.3), catalogue/dossier work (Phase 2.4), authentication resilience (`19fd2a2`), and Phase 2.5.1–2.5.3 did not add or change backend HTTP routes. In particular, `BoardDiscoveryService` is an in-process service, and source-registry synchronization is a CLI; neither is a public HTTP endpoint. The three Jobs API paths below remain the latest evidenced live Jobs API contract.
 
 ## 1. Live, Runtime-Verified Routes
 
@@ -65,9 +65,9 @@ All `/api/v1/jobs` endpoints require an active authenticated user via `get_curre
 
 Concurrent submissions of the same posting are handled in `JobIngestionService`: a recognized source-identity or posting-identity uniqueness conflict is retried a bounded number of times, each attempt using a new database session. If the conflict persists, `PostingIdentityConflictError` is raised and the route returns `409 Conflict`.
 
-Out-of-scope endpoints not implemented in Phase 2.2.4:
+HTTP endpoints not registered in the current API (the Phase 2.2.4 scope list is retained):
 
-- `POST /api/v1/jobs/discover`
+- `POST /api/v1/jobs/discover` — still not registered; discovery is currently an in-process service, not an HTTP endpoint.
 - `GET /api/v1/jobs/sources`
 - `GET /api/v1/jobs/sources/{id}`
 - `POST /api/v1/jobs/apply`
@@ -136,40 +136,53 @@ Frontend validation after this change: `npm run lint`, `npm run typecheck`, and 
 
 The backend contains the shared connector contract (`BaseConnector`, `RawJobPosting`, and `ConnectorSourceConfig`) and provider adapters for:
 
-- Greenhouse public job-board API, including targeted individual-posting retrieval and board metadata retrieval.
-- Lever public postings API, including global and EU endpoints and targeted individual-posting retrieval.
-- Ashby public job-board API, including exact canonical posting URL lookup. Ashby external job IDs may be `None`.
+- Greenhouse public job-board API, including board-level posting retrieval, targeted individual-posting retrieval, and board metadata retrieval.
+- Lever public postings API, including global and EU endpoints, paginated board retrieval, and targeted individual-posting retrieval.
+- Ashby public job-board API, including board-level retrieval and exact canonical posting URL lookup. Ashby external job IDs may be `None`.
 
 The URL resolver in `backend/app/services/job_url_resolver.py` accepts allowlisted HTTPS ATS posting URLs for Greenhouse, Lever, and Ashby. It validates hosts, ports, credentials, paths, and identifiers; applies provider-aware canonical query handling; and returns provider/board/region/identity/API-endpoint information. It is a supported-ATS URL resolver, not generic career-page scraping.
 
-`JobNormalizer`, `EntryLevelClassifier`, and `JobIngestionService` (`backend/app/services/job_ingestion_service.py`) implement the deterministic transformation and transactional persistence flow.
+`JobNormalizer`, `EntryLevelClassifier`, and `JobIngestionService` (`backend/app/services/job_ingestion_service.py`) implement deterministic transformations and transactional persistence. For board discovery, `JobIngestionService` exposes the reusable posting-persistence path used by the discovery orchestrator.
 
-`JobIngestionService` and the Phase 2.2.4 FastAPI routes are implemented in code, and the Phase 2.2.4 routes were confirmed in the live running server's OpenAPI schema on 10 December 2026. Phase 2.2.5 added deterministic end-to-end tests using `httpx.MockTransport` and PostgreSQL concurrency and bounded-retry tests. One user-run live manual-ingestion smoke test later succeeded; broad provider certification and scheduled polling remain pending.
+#### Source registry — Phase 2.5.2
+
+`backend/app/services/source_registry.py` validates and synchronizes a manifest of known ATS board sources. Board-source identity is `(ats_provider, api_region, board_identifier)`, with provider-specific region validation. `backend/app/cli/sync_sources.py` exposes manifest synchronization and dry-run operation. The example manifest at `backend/data/sources/manifest.example.json` is illustrative and must not be treated as a production source list. Registry synchronization is idempotent, rejects duplicate/invalid entries, preserves operational health fields, and does not automatically deactivate omitted sources.
+
+#### In-process board discovery — Phase 2.5.3
+
+`backend/app/services/board_discovery_service.py` selects active registered board sources, snapshots their configuration, closes the database session before network I/O, and fetches postings through the corresponding connector's `fetch_postings()` method. It creates a batch identifier and one `DiscoveryRun` per source, then persists each posting independently through `JobIngestionService`. Per-source telemetry records inserted, updated, skipped, and failed postings, final run status, fetch/finalization timestamps, and sanitized diagnostics. Source finalization rechecks the active flag and full source identity before updating run/health state.
+
+The board-discovery service is callable in-process; it is not scheduled, exposed as an HTTP endpoint, or run by a dedicated worker. It does not acquire `SourceExecutionLease`, dispatch `TransactionalOutbox` events, detect missing postings, or close/reopen postings. During discovery, an existing `closed_at` value is preserved. These Phase 2.5.2–2.5.3 changes added no database migration; the recorded migration head remains `0007`.
+
+Phase 2.2.4 routes remain the three Jobs API routes confirmed in the live server's OpenAPI schema on 10 December 2026. Phase 2.5.3 adds service-layer orchestration only. The 16 December 2026 full backend regression passed with 720 passed and 2 skipped; focused discovery/ingestion/source-registry tests passed 153 tests. One user-run live manual-ingestion smoke test succeeded earlier; the new discovery tests do not establish broad live-provider certification or recurring polling.
 
 ### Current Phase 2 numbering
 
-| Milestone | Scope                                                                                                                                     | Status                                                             |
-| --------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| **2.1**   | ATS connector and discovery foundation: schema, provider adapters, normalization/classification, and geographic reference-data foundation | Complete                                                           |
-| **2.2.1** | ATS URL resolver and request/response schemas                                                                                             | Complete                                                           |
-| **2.2.2** | Targeted retrieval for Greenhouse, Lever, and Ashby                                                                                       | Complete                                                           |
-| **2.2.3** | Job ingestion service and transactional persistence                                                                                       | Complete                                                           |
-| **2.2.4** | Authenticated Jobs API                                                                                                                    | Implemented and verified                                           |
-| **2.2.5** | End-to-end integration and regression                                                                                                     | Complete                                                           |
-| **2.3**   | Initial Frontend Job Discovery Integration                                                                                                | Complete; `494e36e`                                                |
-| **2.3.1** | Frontend architecture and API integration foundation                                                                                      | Complete; `494e36e`                                                |
-| **2.3.2** | Manual ATS URL submission and ingestion feedback                                                                                          | Complete; `494e36e`                                                |
-| **2.3.3** | Persisted job catalogue and pagination                                                                                                    | Re-scoped to and complete in 2.4.1                                 |
-| **2.3.4** | Job detail view and source information                                                                                                    | Re-scoped to and complete in 2.4.3                                 |
-| **2.3.5** | Search, filters, and UI states                                                                                                            | Filters/states delivered in 2.4.1–2.4.2; free-text search deferred |
-| **2.3.6** | Frontend/backend integration regression                                                                                                   | Expanded regression complete in 2.4.4                              |
-| **2.4.1** | Shared catalogue and responsive application shell                                                                                         | Complete; `78030ac`                                                |
-| **2.4.2** | Classification/provider filters and filter-aware pagination                                                                               | Complete; `39bedf8`                                                |
-| **2.4.3** | Frontend job dossier                                                                                                                      | Complete; `d205f6a`                                                |
-| **2.4.4** | Catalogue/dossier integration and regression                                                                                              | Complete; browser-verified                                         |
-| **2.5**   | Automated Job Discovery & Ingestion                                                                                                       | Next                                                               |
-| **2.6**   | Candidate-job matching and relevance ranking                                                                                              | Planned                                                            |
-| **2.7**   | Job alerts and notifications                                                                                                              | Planned                                                            |
+| Milestone | Scope                                                                                                                                     | Status                                                               |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| **2.1**   | ATS connector and discovery foundation: schema, provider adapters, normalization/classification, and geographic reference-data foundation | Complete                                                             |
+| **2.2.1** | ATS URL resolver and request/response schemas                                                                                             | Complete                                                             |
+| **2.2.2** | Targeted retrieval for Greenhouse, Lever, and Ashby                                                                                       | Complete                                                             |
+| **2.2.3** | Job ingestion service and transactional persistence                                                                                       | Complete                                                             |
+| **2.2.4** | Authenticated Jobs API                                                                                                                    | Implemented and verified                                             |
+| **2.2.5** | End-to-end integration and regression                                                                                                     | Complete                                                             |
+| **2.3**   | Initial Frontend Job Discovery Integration                                                                                                | Complete; `494e36e`                                                  |
+| **2.3.1** | Frontend architecture and API integration foundation                                                                                      | Complete; `494e36e`                                                  |
+| **2.3.2** | Manual ATS URL submission and ingestion feedback                                                                                          | Complete; `494e36e`                                                  |
+| **2.3.3** | Persisted job catalogue and pagination                                                                                                    | Re-scoped to and complete in 2.4.1                                   |
+| **2.3.4** | Job detail view and source information                                                                                                    | Re-scoped to and complete in 2.4.3                                   |
+| **2.3.5** | Search, filters, and UI states                                                                                                            | Filters/states delivered in 2.4.1–2.4.2; free-text search deferred   |
+| **2.3.6** | Frontend/backend integration regression                                                                                                   | Expanded regression complete in 2.4.4                                |
+| **2.4.1** | Shared catalogue and responsive application shell                                                                                         | Complete; `78030ac`                                                  |
+| **2.4.2** | Classification/provider filters and filter-aware pagination                                                                               | Complete; `39bedf8`                                                  |
+| **2.4.3** | Frontend job dossier                                                                                                                      | Complete; `d205f6a`                                                  |
+| **2.4.4** | Catalogue/dossier integration and regression                                                                                              | Complete; browser-verified                                           |
+| **2.5**   | Automated Job Discovery & Ingestion                                                                                                       | In progress; in-process service delivered, scheduled runtime pending |
+| **2.5.1** | ATS board-fetch and ingestion primitives                                                                                                  | Complete                                                             |
+| **2.5.2** | Manifest-driven source registry and synchronization CLI                                                                                   | Complete                                                             |
+| **2.5.3** | In-process board discovery, persistence, and `DiscoveryRun` telemetry                                                                     | Complete; `895c119`                                                  |
+| **2.6**   | Candidate-job matching and relevance ranking                                                                                              | Planned                                                              |
+| **2.7**   | Job alerts and notifications                                                                                                              | Planned                                                              |
 
 Earlier notes used “2.3” for normalization/classification; the later consolidated roadmap grouped those foundation capabilities under 2.1 and used 2.3 for initial frontend integration. The original 2.3.1–2.3.6 breakdown was proposed and later re-baselined: 2.3.1–2.3.2 shipped in `494e36e`; catalogue/dossier/filter/regression work moved into the more detailed 2.4 plan. The entries above retain traceability without treating moved work as duplicate delivery.
 
@@ -207,18 +220,17 @@ The term **manual ATS URL ingestion** refers to submitting a supported Greenhous
 - **2.2.2 complete:** targeted provider retrieval for the resolved posting.
 - **2.2.3 complete:** orchestration, normalization/classification integration, source/job/posting persistence, idempotency, and atomic rollback behavior (`JobIngestionService`).
 - **2.2.4 implemented and verified (10 December 2026: 20 focused API tests, 566-test backend regression, live OpenAPI route inspection):** authenticated HTTP routes (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registration in the versioned router.
-- **2.2.5 complete:** deterministic end-to-end integration tests using `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and the 575-test full backend regression at the 11 December checkpoint. One user-run live manual-ingestion smoke test later succeeded, but broad provider certification and automated polling remain pending. Bulk discovery and background worker orchestration are not implemented. The initial frontend integration is Phase 2.3 (`494e36e`); the expanded catalogue, filters, and dossier are complete under Phase 2.4.1–2.4.4.
+- **2.2.5 complete:** deterministic end-to-end integration tests using `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and the 575-test full backend regression at the 11 December checkpoint. One user-run live manual-ingestion smoke test later succeeded; broad provider certification remains pending. Board-level discovery is now implemented as an on-demand in-process service in Phase 2.5.3, but recurring scheduling and background worker orchestration are not implemented. The initial frontend integration is Phase 2.3 (`494e36e`); the expanded catalogue, filters, and dossier are complete under Phase 2.4.1–2.4.4.
 
 Generic JSON-LD `JobPosting` extraction, OpenGraph extraction, and arbitrary career-page scraping are not implemented by the supported-ATS resolver.
 
-### Latest regression evidence — 15 December 2026
+### Latest regression evidence — 16 December 2026
 
-- Full backend suite: **590 passed, 2 skipped, 0 failed, 3 warnings**.
-- Focused Jobs API tests: **20 passed**.
-- Focused ingestion service + deterministic E2E tests: **31 passed, 2 skipped**.
-- Authentication tests: **2 passed**.
-- Frontend lint, typecheck, and production build: passed after the authentication-resilience change.
-- These tests do not add new HTTP routes. The Jobs API route list above remains the three routes last evidenced in live OpenAPI on 10 December 2026.
+- Full backend suite: **720 passed, 2 skipped, 0 failed, 3 warnings** (587.18s).
+- Focused Phase 2.5.3 command covering `test_board_discovery_service.py`, `test_job_ingestion_service.py`, `test_source_registry.py`, and `test_cli_sync_sources.py`: **153 passed, 0 failed, 2 warnings** (233.38s).
+- The focused result covers the in-process discovery service, ingestion compatibility, source-registry behavior, and registry CLI tests.
+- Frontend lint, typecheck, and production build were last recorded as passing on 15 December 2026 after the authentication-resilience change; they were not rerun as part of the 16 December backend discovery change.
+- The Jobs API route list is unchanged. The latest evidenced live OpenAPI confirmation remains 10 December 2026; Phase 2.5.1–2.5.3 did not add or change HTTP routes.
 
 ## 4. Geographic Reference Data
 

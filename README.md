@@ -6,17 +6,19 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 ## Current Project Status
 
-**Documentation snapshot:** 15 December 2026
+**Documentation snapshot:** 16 December 2026
 
-**Latest pushed application commit:** `19fd2a2` — `fix(auth): preserve sessions during API outages`
+**Latest pushed application commit:** `895c119` — `feat(discovery): add in-process ATS board discovery`
 
-**Git state (15 December 2026):** `main` and `origin/main` both point to `19fd2a2` (`19fd2a213c985c5eb8b9c7a9d92379be34553d65`). The commit is pushed and confirmed by `git log`.
+**Git state (16 December 2026):** the user confirmed that `895c119` was pushed successfully from `main` to `origin/main` (`636c9d3..895c119`). The last pre-push working-tree check showed only the machine-specific `frontend/next.config.mjs` modification; that file was not included in the commit. A post-push working-tree check has not yet been recorded.
 
-**Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience).
+**Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). The latest backend discovery milestone is `895c119`.
 
-**Recorded Alembic migration head:** `0007`
+**Recorded Alembic migration head:** `0007` (unchanged by Phase 2.5.1–2.5.3)
 
-**Latest recorded full backend test run (15 December 2026):** 590 passed, 2 skipped, 0 failed, 3 warnings (6m36s).
+**Latest full backend regression (16 December 2026):** 720 passed, 2 skipped, 0 failed, 3 warnings (587.18s).
+
+**Focused Phase 2.5.3 regression (16 December 2026):** 153 passed, 0 failed, 2 warnings across board discovery, ingestion, source registry, and source-registry CLI tests.
 
 **Latest frontend validation (15 December 2026):** `npm run lint`, `npm run typecheck`, and `npm run build` passed after the authentication-resilience changes. The production build compiled the catalogue and dossier routes successfully. The build continues to emit a non-failing Next.js 16.5.1 warning that React 18 support is deprecated and React 19 is required before Next.js 17.
 
@@ -55,7 +57,10 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.4.3 — Job dossier:** complete and pushed in `d205f6a`; detail view backed by `GET /api/v1/jobs/{job_id}`, safe plain-text description rendering, validated external URLs, source postings, and loading/error/not-found handling.
 - **Phase 2.4.4 — Integration and regression:** browser-verified on 15 December 2026. Manual ingestion/duplicate refresh, filters, combined filters, reset/no-match behavior, dossier navigation, invalid/missing IDs, responsive layouts, and real browser pagination against 25 synthetic rows were tested.
 - **Authentication resilience:** implemented and pushed in `19fd2a2`; network/server unavailability no longer clears the local token or falsely signs the user out. A dedicated session-unavailable panel and retry path were runtime-verified.
-- **Documentation/API boundary:** Phases 2.3 and 2.4 and the authentication-resilience change did not add backend HTTP routes or database migrations. The current Jobs API remains the three routes confirmed in live OpenAPI on 10 December 2026.
+- **Phase 2.5.1 — ATS board-fetch foundation:** complete; Greenhouse, Lever, and Ashby expose board-posting retrieval through `fetch_postings()`, with connector retry/backoff behavior and deterministic normalization/classification primitives.
+- **Phase 2.5.2 — Source registry:** complete and pushed before `895c119`; manifest-driven source validation/synchronization and the `sync_sources` CLI are implemented.
+- **Phase 2.5.3 — In-process board discovery:** complete and pushed in `895c119`; `BoardDiscoveryService` fetches active registered boards, persists per-source `DiscoveryRun` telemetry, and ingests each posting independently through `JobIngestionService`.
+- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.3 did not add backend HTTP routes or database migrations. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
 
 ### Current milestone and remaining work
 
@@ -63,13 +68,15 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.2.1–2.2.5:** complete — supported ATS URL resolution, targeted retrieval, ingestion service, authenticated Jobs API, and deterministic/DB integration regression.
 - **Phase 2.3:** complete for the initial frontend integration and manual submission scope (`494e36e`). Its original proposed sub-phases 2.3.3–2.3.6 were moved into the more detailed Phase 2.4 delivery plan, not silently dropped; their delivery mapping is documented below.
 - **Phase 2.4.1–2.4.4:** complete — catalogue, filters, dossier, and browser-verified integration/regression.
-- **Latest pushed commit:** `19fd2a2` — authentication resilience. `main` and `origin/main` are synchronized at this commit.
-- **Next milestone — Phase 2.5: Automated Job Discovery & Ingestion.** Build the source registry and operational polling/scheduling/worker/outbox pipeline so known company ATS boards are fetched automatically, normalized, classified, persisted, refreshed, and checked for closure/unavailability. This is not implemented yet.
+- **Phase 2.5.1–2.5.3:** complete — ATS board-fetch primitives, manifest-driven source registry/CLI, and the in-process board-discovery/persistence/telemetry service.
+- **Latest pushed commit:** `895c119` — in-process ATS board discovery. The user-confirmed push advanced `origin/main` from `636c9d3` to `895c119`.
+- **Phase 2.5 remains in progress.** In-process discovery can be invoked by application code, but recurring scheduling, a dedicated worker, operational source leases, transactional-outbox dispatch, and automatic posting-closure policy are not yet implemented.
+- **Next engineering scope within Phase 2.5:** design and implement the operational runtime (scheduler/worker, lease and outbox lifecycle), then separately specify safe stale/closure semantics and repeatable live-provider verification.
 - **Phase 2.6:** candidate-job matching and relevance ranking — planned after automated ingestion is operational.
 - **Phase 2.7:** job alerts and notifications — planned.
 - **Later:** application preparation/tracking and human-approved application automation — planned; automatic submission is not implemented.
 - **Remaining geographic work:** GeoNames alternate-name import, authoritative ISO 3166-2 crosswalk verification, broader location-string resolution/ambiguity handling, and a separately authorized Admin2 policy.
-- **External ATS verification:** a single user-run manual-ingestion smoke test succeeded; repeated live-provider reliability, rate-limit behavior, and scheduled polling remain to be verified during Phase 2.5.
+- **External ATS verification:** a single user-run manual-ingestion smoke test succeeded. Phase 2.5.3 discovery tests use mocked connector responses; repeatable live-provider reliability/rate-limit checks and recurring scheduled polls remain outstanding.
 
 > **Status rule:** the presence of a connector, table, DTO, lease, outbox row, or Celery dependency does not mean automated discovery is running. No production scheduler/worker/outbox dispatcher is claimed as operational. `closed_at IS NULL` is not proof that a job is currently open.
 
@@ -96,7 +103,10 @@ The canonical sequence below preserves the frontend integration milestone **2.3*
 | **2.4.2** | Classification/provider filters and filter-aware pagination                                                                                   | Complete (`39bedf8`)                                                                                             |
 | **2.4.3** | Frontend job dossier                                                                                                                          | Complete (`d205f6a`)                                                                                             |
 | **2.4.4** | Catalogue/dossier integration and browser regression                                                                                          | Complete; browser-verified 15 December 2026                                                                      |
-| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **Next**                                                                                                         |
+| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **In progress** — in-process discovery delivered; runtime automation remains                                     |
+| **2.5.1** | ATS board-fetch and ingestion primitives                                                                                                      | Complete                                                                                                         |
+| **2.5.2** | Manifest-driven source registry and synchronization CLI                                                                                       | Complete                                                                                                         |
+| **2.5.3** | In-process board discovery, per-posting persistence, and `DiscoveryRun` telemetry                                                             | Complete; pushed in `895c119`                                                                                    |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                                  | Planned                                                                                                          |
 | **2.7**   | Job alerts and notifications                                                                                                                  | Planned                                                                                                          |
 | **Later** | Human-approved application automation                                                                                                         | Planned                                                                                                          |
@@ -132,7 +142,7 @@ The provider connector layer uses `BaseConnector`, `RawJobPosting`, and `Connect
 - **Lever:** public postings API support for global and EU regions, pagination, compensation parsing, and individual posting retrieval.
 - **Ashby:** public job-board retrieval and exact canonical posting URL lookup. Ashby records may have `external_job_id = None`; the model permits this and canonical URL is the alternative posting identity.
 
-The adapters are service-layer components. Their presence alone does not make bulk discovery HTTP endpoints or automated discovery orchestration available. The separate manual-ingestion HTTP flow and its first frontend catalogue integration are described in Phases 2.2 and 2.4.1. Connector tests mock HTTP responses.
+The adapters are service-layer components, not HTTP endpoints. The Phase 2.5.3 `BoardDiscoveryService` now orchestrates board-level retrieval and persistence in-process; there is still no public bulk-discovery HTTP route or recurring scheduler/worker. The separate manual-ingestion HTTP flow and frontend catalogue are described in Phases 2.2–2.4. Connector and discovery tests mock HTTP responses.
 
 #### Normalization and entry-level classification
 
@@ -220,7 +230,7 @@ Verification (10 December 2026):
 - PostgreSQL concurrency and bounded-retry tests passed.
 - Historical full backend regression at the 11 December 2026 checkpoint: 575 passed, 0 failed, 3 warnings. The latest 15 December regression is recorded in the current verification section above.
 
-A single user-run live manual-ingestion smoke test against a supported ATS posting succeeded, including idempotent duplicate handling; broad external-provider certification is not claimed. Bulk discovery and background worker orchestration remain Phase 2.5 work. The initial frontend integration is Phase 2.3; the expanded catalogue/dossier delivery is Phase 2.4.
+A single user-run live manual-ingestion smoke test against a supported ATS posting succeeded, including idempotent duplicate handling; broad external-provider certification is not claimed. In-process board discovery is implemented in Phase 2.5.3; recurring scheduling, dedicated worker execution, and background orchestration remain outstanding. The initial frontend integration is Phase 2.3; the expanded catalogue/dossier delivery is Phase 2.4.
 
 ### Phase 2.3 — Frontend Job Discovery Integration (initial milestone; complete)
 
@@ -285,6 +295,41 @@ Implemented and pushed in `19fd2a2` (`fix(auth): preserve sessions during API ou
 
 Runtime verification on 15 December 2026: stopping the backend and refreshing the frontend showed the unavailable panel while retaining the token. Restarting the backend and selecting Retry restored the session without a browser refresh or re-login. This change adds no backend endpoint or migration.
 
+### Phase 2.5 — Automated Job Discovery & Ingestion (in progress)
+
+#### Phase 2.5.1 — ATS board-fetch foundation (complete)
+
+- Greenhouse, Lever, and Ashby connectors expose board-level `fetch_postings()` retrieval. Greenhouse and Ashby use a board-listing request; Lever supports paginated retrieval with a safety ceiling.
+- Shared connector request behavior includes timeout/retry handling and backoff, including provider `Retry-After` handling where supplied.
+- `JobNormalizer` and `EntryLevelClassifier` provide deterministic normalization/classification for discovered records. These transformations do not themselves perform persistence.
+- This sub-phase established retrieval primitives; it did not by itself provide source selection, run orchestration, or a scheduler.
+
+#### Phase 2.5.2 — Source registry (complete)
+
+- `backend/app/services/source_registry.py` validates and synchronizes a manifest of known ATS board sources.
+- Canonical board-source identity is `(ats_provider, api_region, board_identifier)`. Supported providers are Greenhouse, Lever, and Ashby; accepted API regions are provider-specific.
+- `backend/app/cli/sync_sources.py` provides the `sync_sources` command, including dry-run support. Example: `docker compose exec backend python -m app.cli.sync_sources --manifest data/sources/manifest.example.json --dry-run`.
+- Synchronization is idempotent, rejects duplicate/invalid manifest entries, performs atomic persistence, preserves operational health fields, and does not automatically deactivate sources missing from a manifest.
+- `backend/data/sources/manifest.example.json` is an example only. Review and replace its illustrative entries before running a non-dry-run sync.
+
+#### Phase 2.5.3 — In-process board discovery (complete; `895c119`)
+
+`backend/app/services/board_discovery_service.py` orchestrates the currently registered active board sources through the existing connector and ingestion layers:
+
+- Selects active sources with valid board identifiers and required provider/company configuration; URL-only manual-ingestion sources are excluded.
+- Copies source configuration and closes the database session before making network requests.
+- Creates a batch identifier and a `DiscoveryRun` record per source before fetching the board.
+- Calls the provider connector's `fetch_postings()` method, then passes each returned posting through `JobIngestionService` for normalization, classification, and transactional persistence.
+- Persists each posting independently, allowing malformed or failed records to be counted without rolling back successful siblings. Inserted, updated, skipped, and failed counts are recorded.
+- Finalizes run status (`completed`, `partial`, or `failed`) and source health using fetch outcome separately from per-posting processing outcome. Finalization revalidates source identity/status and avoids reactivating or updating a changed/deactivated source.
+- Preserves an existing posting's `closed_at` value during discovery. Missing-posting detection, automatic closure/reopening, and a multi-observation availability policy are not part of this sub-phase.
+
+Verification on 16 December 2026:
+
+- Focused command covering board discovery, ingestion, source registry, and registry CLI tests: **153 passed, 0 failed, 2 warnings**.
+- Full backend suite: **720 passed, 2 skipped, 0 failed, 3 warnings**.
+- The 2.5.3 implementation is an in-process service, not a scheduled job or HTTP endpoint. No dedicated discovery worker, scheduler, lease coordinator, or transactional-outbox dispatcher is operational yet.
+
 ## Technology Stack
 
 | Layer                         | Technology                                                                                                           |
@@ -313,14 +358,19 @@ JobSprint/
 │   ├── alembic/versions/       # migrations 0001 through 0007
 │   ├── app/
 │   │   ├── api/v1/             # auth, profile/resume, and jobs routes
+│   │   ├── cli/                # source-registry synchronization CLI
 │   │   ├── core/               # settings, security, database session
 │   │   ├── models/             # user, profile, resume, job, geographic models
 │   │   └── services/
 │   │       ├── connectors/     # Greenhouse, Lever, Ashby ATS adapters
-│   │       ├── geonames/       # manifest, readers, parsers, normalization, importers/audits
+│   │       ├── geonames/       # manifest, readers, parsers, importers/audits
+│   │       ├── board_discovery_service.py
+│   │       ├── source_registry.py
+│   │       ├── job_ingestion_service.py
 │   │       ├── job_normalizer.py
 │   │       ├── job_url_resolver.py
 │   │       └── entry_level_classifier.py
+│   ├── data/sources/           # source registry manifest/example
 │   └── tests/
 └── frontend/
     └── src/app/
@@ -414,6 +464,12 @@ docker compose exec backend pytest -q
 # Focused ATS connector and URL resolver tests
 docker compose exec backend pytest tests/test_ashby_connector.py tests/test_greenhouse_connector.py tests/test_lever_connector.py tests/test_job_url_resolver.py -v
 
+# Phase 2.5.3 discovery / ingestion / source-registry regression
+docker compose exec backend pytest -v tests/test_board_discovery_service.py tests/test_job_ingestion_service.py tests/test_source_registry.py tests/test_cli_sync_sources.py
+
+# Source registry manifest validation (dry-run only; review manifest first)
+docker compose exec backend python -m app.cli.sync_sources --manifest data/sources/manifest.example.json --dry-run
+
 # GeoNames-specific tests
 docker compose exec backend pytest tests/services/geonames/ -q
 
@@ -422,12 +478,21 @@ git diff --check
 git diff --cached --check
 ```
 
-## Roadmap After This Snapshot
+## Remaining Phase 2.5 Work
 
-- **Phase 2.5 — Automated Job Discovery & Ingestion (next):** build a registry of known company ATS boards, scheduled discovery runs, operational worker execution, transactional-outbox dispatch, source leases, bounded retries, and continuous ingestion through the existing Greenhouse, Lever, and Ashby connectors. Normalize/classify new and changed postings, preserve source provenance, and refresh the catalogue without manual URL submission.
-- **Phase 2.5 availability lifecycle:** define evidence-based posting verification and closure rules. A missed posting in one poll must not automatically be treated as closed; account for provider failures, rate limits, and transient outages. Track `last_seen_at`, `last_verified_at`, and `closed_at` according to an explicit policy. The presence of `closed_at IS NULL` alone does not prove that a posting is open.
-- **Phase 2.5 operational work:** deploy and verify a scheduler and worker service; make `DiscoveryRun`, `SourceExecutionLease`, and `TransactionalOutbox` operational; implement source health, retry/backoff, idempotent persistence, and recovery behavior. Redis/Celery dependencies and database tables exist, but the runtime worker/dispatcher is not yet operational.
-- **Known-board boundary:** the first automated version polls a registry of known company boards. Discovering entirely new companies and their ATS boards automatically is a separate later capability.
+- **Scheduling and runtime:** add a scheduler and dedicated worker execution path for the existing in-process `BoardDiscoveryService`; define deployment and concurrency behavior. No recurring polling is running today.
+- **Execution coordination:** operationalize `SourceExecutionLease` for single-flight/lease ownership and expiry/recovery. Its table currently exists only as a database foundation; Phase 2.5.3 does not acquire or renew leases.
+- **Transactional outbox:** implement the outbox producer/dispatcher lifecycle, delivery retries, idempotent consumers, and operational observability. The table exists, but the dispatcher is not implemented.
+- **Availability lifecycle:** define evidence-based posting verification and closure rules. A missed posting in one poll or a source outage must not automatically be treated as closed. Distinguish observed, stale/unverified, temporarily unavailable, and confirmed closed states; preserve `closed_at` until an explicit policy authorizes a transition.
+- **Known-board boundary:** the first automated version polls a curated registry of known company boards. Discovering entirely new companies and locating their ATS boards automatically is a separate later capability.
+- **External ATS certification:** extend the single successful manual-ingestion smoke test to repeatable provider-specific board-fetch and discovery tests that account for rate limits and transient failures. Current automated tests use mocked provider responses; successful mocked tests are not broad live-provider certification.
+- **Phase 2.6 — Candidate-job matching and relevance ranking:** use confirmed candidate preferences/profile evidence and job attributes to explain why an opportunity is relevant. Do not merge job identities solely by `dedupe_key`.
+- **Phase 2.7 — Job alerts and notifications:** notify candidates about newly discovered and materially changed opportunities, with user-controlled preferences and deduplication.
+- **Later — Application workflow:** application preparation, tracking, resume tailoring, and human-approved submission. No autonomous application submission is implemented.
+- **Geographic work:** complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification; retain Admin2 import/re-parenting gates; implement deterministic location resolution with ambiguity/confidence handling and integrate remote-work mode/scope into live ATS ingestion.
+
+The roadmap is not a statement that these remaining items are already implemented.
+
 - **Phase 2.6 — Candidate-job matching and relevance ranking:** use confirmed candidate preferences/profile evidence and job attributes to explain why an opportunity is relevant. Do not merge job identities solely by `dedupe_key`.
 - **Phase 2.7 — Job alerts and notifications:** notify candidates about newly discovered and materially changed opportunities, with user-controlled preferences and deduplication.
 - **Later — Application workflow:** application preparation, tracking, resume tailoring, and human-approved submission. No autonomous application submission is implemented.
