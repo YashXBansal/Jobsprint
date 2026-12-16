@@ -6,7 +6,9 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
+from enum import Enum
 from typing import Any, Callable, Optional
+import uuid
 
 from sqlalchemy import asc, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -79,9 +81,23 @@ class IngestionPersistenceError(JobIngestionError):
     """Raised when database persistence fails or rolls back."""
 
 
+class PersistenceDisposition(str, Enum):
+    INSERTED = "inserted"
+    UPDATED = "updated"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class DiscoveredPostingResult:
+    disposition: PersistenceDisposition
+    job_id: uuid.UUID
+    posting_id: uuid.UUID
+    source_id: uuid.UUID
+
+
 @dataclass(frozen=True)
 class _PreparedIngestion:
-    resolved: ResolvedJobUrl
+    resolved: Optional[ResolvedJobUrl]
     raw_posting: RawJobPosting
     normalized: Any
     classification: Any
@@ -449,6 +465,10 @@ class JobIngestionService:
         if normalized_provider == "ashby":
             return AshbyConnector()
         raise UnsupportedOrInvalidJobUrlError(f"Unsupported ATS provider: {provider!r}")
+
+    def build_connector(self, provider: str, api_region: str) -> BaseConnector:
+        """Public wrapper around the configured connector factory."""
+        return self._build_connector(provider=provider, api_region=api_region)
 
     def ingest(self, request: JobIngestRequest) -> JobIngestResponse:
         if request is None or not getattr(request, "url", None) or not str(request.url).strip():
@@ -853,7 +873,8 @@ class JobIngestionService:
             try:
                 with session.begin():
                     source = self._get_or_create_source(session, prepared)
-                    posting, created = self._upsert_posting_and_job(session, source, prepared)
+                    posting, disposition = self._upsert_posting_and_job(session, source, prepared)
+                    created = disposition is PersistenceDisposition.INSERTED
                     self._sync_locations(session, posting, prepared)
                     self._sync_remote_eligibility(session, posting, prepared)
 
@@ -901,13 +922,206 @@ class JobIngestionService:
                 session.close()
         raise IngestionPersistenceError("Exhausted concurrency retry attempts.")
 
+    def persist_discovered_posting(
+        self,
+        raw_posting: RawJobPosting,
+        source_config: ConnectorSourceConfig,
+        *,
+        source_id: uuid.UUID,
+        discovered_at: Optional[datetime] = None,
+    ) -> DiscoveredPostingResult:
+        """Persist one posting discovered via a registered source.
+
+        Reuses the ingestion transformation and persistence sequence. Never
+        creates, reactivates, or mutates source health fields. Never clears
+        ``closed_at`` on an existing posting. Bounded identity-race retry is
+        preserved (one session per attempt, new session on recognized unique
+        race).
+        """
+        if raw_posting is None or not isinstance(raw_posting, RawJobPosting):
+            raise PostingNormalizationError("A RawJobPosting instance is required.")
+        if source_config is None or not isinstance(source_config, ConnectorSourceConfig):
+            raise PostingNormalizationError("A ConnectorSourceConfig is required.")
+        if not isinstance(source_id, uuid.UUID):
+            raise PostingNormalizationError("source_id must be a UUID.")
+
+        fetched_at = discovered_at or _utc_now()
+
+        provider = (source_config.ats_provider or "").strip().lower()
+        board_token = (source_config.board_identifier or "").strip()
+        api_region = _normalize_api_region(getattr(source_config, "api_region", None))
+
+        if not provider or not board_token:
+            raise PostingNormalizationError(
+                "ConnectorSourceConfig is missing provider or board_identifier."
+            )
+
+        normalized = self._normalize_posting(raw_posting, source_config)
+        classification = self._classify_posting(normalized)
+
+        classification_label = _extract_classification_label(classification)
+        classification_reason = _extract_classification_reason(classification)
+        classification_confidence = _extract_classification_confidence(classification)
+
+        canonical_url = _clean_optional_str(getattr(normalized, "canonical_url", None))
+        if not canonical_url:
+            raise PostingNormalizationError(
+                "Normalized posting is missing canonical_url."
+            )
+
+        _require_max_length(
+            canonical_url,
+            field_label="JobSourcePosting.canonical_url",
+            max_length=_column_max_length(JobSourcePosting, "canonical_url"),
+            error_cls=PostingNormalizationError,
+        )
+
+        if provider == "ashby":
+            resolved_external_id: Optional[str] = None
+        else:
+            resolved_external_id = (
+                _clean_optional_str(getattr(normalized, "external_job_id", None))
+                or _clean_optional_str(getattr(raw_posting, "external_job_id", None))
+            )
+
+        final_dedupe_key = _finalize_dedupe_key(getattr(normalized, "dedupe_key", None))
+
+        company_name = _clean_optional_str(source_config.company_name) or ""
+        if not company_name:
+            raise PostingNormalizationError(
+                "ConnectorSourceConfig.company_name is required."
+            )
+
+        self._validate_persisted_lengths(
+            normalized=normalized,
+            raw_posting=raw_posting,
+            company_name=company_name,
+            canonical_url=canonical_url,
+            external_job_id=resolved_external_id,
+            dedupe_key=final_dedupe_key,
+        )
+
+        snapshot = _build_normalized_snapshot(
+            normalized=normalized,
+            canonical_url=canonical_url,
+            company_name=company_name,
+            external_job_id=resolved_external_id,
+            dedupe_key=final_dedupe_key,
+            classification_label=classification_label,
+            classification_reason=classification_reason,
+            classification_confidence=classification_confidence,
+        )
+        content_hash = _compute_content_hash(snapshot)
+
+        prepared = _PreparedIngestion(
+            resolved=None,
+            raw_posting=raw_posting,
+            normalized=normalized,
+            classification=classification,
+            source_config=source_config,
+            company_name=company_name,
+            api_region=api_region,
+            canonical_url=canonical_url,
+            external_job_id=resolved_external_id,
+            dedupe_key=final_dedupe_key,
+            content_hash=content_hash,
+            normalized_snapshot=snapshot,
+            fetched_at=fetched_at,
+        )
+
+        return self._persist_discovered_atomically(prepared, source_id=source_id)
+
+    def _persist_discovered_atomically(
+        self,
+        prepared: _PreparedIngestion,
+        *,
+        source_id: uuid.UUID,
+    ) -> DiscoveredPostingResult:
+        for attempt in range(MAX_CONCURRENCY_RETRIES + 1):
+            session = self._session_factory()
+            try:
+                with session.begin():
+                    source = session.get(JobSource, source_id)
+                    if source is None:
+                        raise PostingIdentityConflictError(
+                            "Registered source no longer exists."
+                        )
+                    if not source.is_active:
+                        raise PostingIdentityConflictError(
+                            "Registered source is inactive."
+                        )
+
+                    expected_provider = (source.ats_provider or "").strip().lower()
+                    expected_board = (source.board_identifier or "").strip()
+                    expected_region = _normalize_api_region(source.api_region)
+                    expected_company = _clean_optional_str(source.company_name) or ""
+
+                    actual_provider = (prepared.source_config.ats_provider or "").strip().lower()
+                    actual_board = (prepared.source_config.board_identifier or "").strip()
+                    actual_company = _clean_optional_str(prepared.source_config.company_name) or ""
+
+                    if (
+                        expected_provider != actual_provider
+                        or expected_board != actual_board
+                        or expected_region != prepared.api_region
+                        or expected_company != actual_company
+                    ):
+                        raise PostingNormalizationError(
+                            "Source configuration does not match the registered source."
+                        )
+
+                    posting, disposition = self._upsert_posting_and_job(
+                        session, source, prepared, preserve_closed_at=True
+                    )
+                    self._sync_locations(session, posting, prepared)
+                    self._sync_remote_eligibility(session, posting, prepared)
+                    session.flush()
+                    result = DiscoveredPostingResult(
+                        disposition=disposition,
+                        job_id=posting.job_id,
+                        posting_id=posting.id,
+                        source_id=source.id,
+                    )
+                return result
+            except JobIngestionError:
+                if session.in_transaction():
+                    session.rollback()
+                raise
+            except IntegrityError as exc:
+                if session.in_transaction():
+                    session.rollback()
+                if _is_recognized_identity_unique_race(exc):
+                    if attempt < MAX_CONCURRENCY_RETRIES:
+                        continue
+                    raise PostingIdentityConflictError(
+                        f"Identity uniqueness conflict persisted after retries: {exc}"
+                    ) from exc
+                raise IngestionPersistenceError(
+                    f"Database integrity error during discovery persistence: {exc}"
+                ) from exc
+            except SQLAlchemyError as exc:
+                if session.in_transaction():
+                    session.rollback()
+                raise IngestionPersistenceError(
+                    f"Database persistence error during discovery persistence: {exc}"
+                ) from exc
+            except Exception as exc:
+                if session.in_transaction():
+                    session.rollback()
+                raise IngestionPersistenceError(
+                    f"Unexpected persistence error during discovery persistence: {exc}"
+                ) from exc
+            finally:
+                session.close()
+        raise IngestionPersistenceError("Exhausted concurrency retry attempts.")
+
     def _get_or_create_source(
         self,
         session: Session,
         prepared: _PreparedIngestion,
     ) -> JobSource:
-        provider = (prepared.resolved.provider or "").strip().lower()
-        board_identifier = (prepared.resolved.board_token or "").strip()
+        provider = (prepared.source_config.ats_provider or "").strip().lower()
+        board_identifier = (prepared.source_config.board_identifier or "").strip()
         api_region = prepared.api_region
 
         stmt = select(JobSource).where(
@@ -943,7 +1157,9 @@ class JobIngestionService:
         session: Session,
         source: JobSource,
         prepared: _PreparedIngestion,
-    ) -> tuple[JobSourcePosting, bool]:
+        *,
+        preserve_closed_at: bool = False,
+    ) -> tuple[JobSourcePosting, PersistenceDisposition]:
         external_job_id = prepared.external_job_id
 
         by_external: Optional[JobSourcePosting] = None
@@ -993,7 +1209,8 @@ class JobIngestionService:
 
             existing_posting.last_seen_at = prepared.fetched_at
             existing_posting.last_verified_at = prepared.fetched_at
-            existing_posting.closed_at = None
+            if not preserve_closed_at:
+                existing_posting.closed_at = None
 
             if external_job_id is not None and existing_posting.external_job_id is None:
                 existing_posting.external_job_id = external_job_id
@@ -1039,7 +1256,11 @@ class JobIngestionService:
                 if job is not None:
                     self._apply_normalized_to_job(job, prepared)
 
-            return existing_posting, False
+            return existing_posting, (
+                PersistenceDisposition.SKIPPED
+                if content_unchanged
+                else PersistenceDisposition.UPDATED
+            )
 
         job = Job()
         self._apply_normalized_to_job(job, prepared)
@@ -1081,7 +1302,7 @@ class JobIngestionService:
         session.add(posting)
         session.flush()
         posting.job = job
-        return posting, True
+        return posting, PersistenceDisposition.INSERTED
 
     def _apply_normalized_to_job(self, job: Job, prepared: _PreparedIngestion) -> None:
         norm = prepared.normalized
