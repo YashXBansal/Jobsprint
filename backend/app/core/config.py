@@ -23,6 +23,10 @@ class Settings(BaseSettings):
 
     CORS_ORIGINS: List[str] = ["http://localhost:3000"]
 
+    # Phase 2.5.4 database connection timeouts (no global statement/lock timeout)
+    DB_POOL_TIMEOUT_SECONDS: int = 30
+    DB_CONNECT_TIMEOUT_SECONDS: int = 10
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

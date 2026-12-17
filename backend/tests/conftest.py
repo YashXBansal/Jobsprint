@@ -6,7 +6,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.main import app
-from app.core.database import get_db
+from app.core.database import get_db, _pg_connect_args
 from app.core.config import settings
 from app.models import Base
 
@@ -125,7 +125,15 @@ def pg_test_session_factory():
                     "(host, port, database) as settings.DATABASE_URL."
                 )
 
-    pg_engine = create_engine(parsed_test_url, pool_pre_ping=True)
+        pg_engine = create_engine(
+            parsed_test_url,
+            pool_pre_ping=True,
+            pool_timeout=settings.DB_POOL_TIMEOUT_SECONDS,
+            connect_args=_pg_connect_args(
+                parsed_test_url.drivername, settings.DB_CONNECT_TIMEOUT_SECONDS
+            ),
+            isolation_level="READ COMMITTED",
+        )
     try:
         Base.metadata.drop_all(bind=pg_engine)
         Base.metadata.create_all(bind=pg_engine)

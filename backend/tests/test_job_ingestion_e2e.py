@@ -29,6 +29,7 @@ from app.services.entry_level_classifier import EntryLevelClassifier
 from app.services.job_ingestion_service import (
     JobIngestionService,
     MAX_CONCURRENCY_RETRIES,
+    PersistenceDisposition,
     _compute_content_hash,
 )
 from app.services.job_normalizer import JobNormalizer
@@ -464,14 +465,14 @@ def test_e2e_recognized_uniqueness_race_converges_on_retry(
                 with competing_session.begin():
                     comp_source = competing_session.get(JobSource, committed_source_id)
                     assert comp_source is not None
-                    comp_posting, comp_created = orig_upsert(competing_session, comp_source, prepared)
+                    comp_posting, comp_disposition = orig_upsert(competing_session, comp_source, prepared)
                     service._sync_locations(competing_session, comp_posting, prepared)
                     service._sync_remote_eligibility(competing_session, comp_posting, prepared)
                     competing_session.flush()
                     winner_ids["source_id"] = comp_source.id
                     winner_ids["job_id"] = comp_posting.job_id
                     winner_ids["posting_id"] = comp_posting.id
-                assert comp_created is True
+                assert comp_disposition is PersistenceDisposition.INSERTED
             finally:
                 competing_session.close()
 
