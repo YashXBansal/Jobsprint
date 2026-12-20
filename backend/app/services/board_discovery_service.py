@@ -90,6 +90,14 @@ _CLEANUP_RELEASE_LEASE_LOST = "LeaseReleaseLost"
 _CLEANUP_RELEASE_FAILED = "LeaseReleaseFailed"
 
 
+class DiscoverySourceNotFoundError(Exception):
+    """Raised when no JobSource exists for the requested source id."""
+
+
+class SourceNotDiscoverableError(Exception):
+    """Raised when a JobSource lacks required board discovery configuration."""
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -155,6 +163,22 @@ class BoardDiscoverySummary:
     sources_skipped: int = 0
 
 
+def _snapshot_from_source_row(row: JobSource) -> Optional[_SourceSnapshot]:
+    board = (row.board_identifier or "").strip()
+    provider = (row.ats_provider or "").strip().lower()
+    region = _normalize_api_region(row.api_region)
+    company = _clean_optional_str(row.company_name) or ""
+    if not board or not provider or not company:
+        return None
+    return _SourceSnapshot(
+        source_id=row.id,
+        ats_provider=provider,
+        api_region=region,
+        board_identifier=board,
+        company_name=company,
+    )
+
+
 class BoardDiscoveryService:
     """Orchestrates leased board discovery over registered active sources."""
 
@@ -208,7 +232,14 @@ class BoardDiscoveryService:
         self._cleanup_margin_seconds = margin
         self._heartbeat_join_timeout_seconds = max_renewal_operation_seconds + margin
 
-    # -- public entry point ------------------------------------------------
+    # -- public entry points -----------------------------------------------
+
+    def discover_source(self, source_id: uuid.UUID) -> DiscoverySourceResult:
+        if not isinstance(source_id, uuid.UUID):
+            raise TypeError("source_id must be a uuid.UUID.")
+        snapshot = self._load_source_snapshot(source_id)
+        batch_id = uuid.uuid4()
+        return self._safe_discover_one(snapshot, batch_id)
 
     def discover_active_sources(self) -> BoardDiscoverySummary:
         batch_id = uuid.uuid4()
@@ -218,21 +249,7 @@ class BoardDiscoveryService:
 
         results: list[DiscoverySourceResult] = []
         for snapshot in snapshots:
-            try:
-                result = self._discover_one_source(snapshot, batch_id)
-            except Exception as exc:
-                logger.warning(
-                    "Unexpected board discovery failure for source %s: %s",
-                    snapshot.source_id,
-                    type(exc).__name__,
-                )
-                result = self._make_result(
-                    snapshot,
-                    run_id=None,
-                    status="failed",
-                    error=type(exc).__name__,
-                )
-            results.append(result)
+            results.append(self._safe_discover_one(snapshot, batch_id))
 
         finished_at = self._clock()
         succeeded = sum(
@@ -269,22 +286,27 @@ class BoardDiscoveryService:
             rows = list(session.execute(stmt).scalars().all())
             snapshots: list[_SourceSnapshot] = []
             for row in rows:
-                board = (row.board_identifier or "").strip()
-                provider = (row.ats_provider or "").strip().lower()
-                region = _normalize_api_region(row.api_region)
-                company = _clean_optional_str(row.company_name) or ""
-                if not board or not provider or not company:
-                    continue
-                snapshots.append(
-                    _SourceSnapshot(
-                        source_id=row.id,
-                        ats_provider=provider,
-                        api_region=region,
-                        board_identifier=board,
-                        company_name=company,
-                    )
-                )
+                snapshot = _snapshot_from_source_row(row)
+                if snapshot is not None:
+                    snapshots.append(snapshot)
             return snapshots
+        finally:
+            session.close()
+
+    def _load_source_snapshot(self, source_id: uuid.UUID) -> _SourceSnapshot:
+        session = self._session_factory()
+        try:
+            row = session.get(JobSource, source_id)
+            if row is None:
+                raise DiscoverySourceNotFoundError(
+                    f"JobSource {source_id} was not found."
+                )
+            snapshot = _snapshot_from_source_row(row)
+            if snapshot is None:
+                raise SourceNotDiscoverableError(
+                    f"JobSource {source_id} is missing required board configuration."
+                )
+            return snapshot
         finally:
             session.close()
 
@@ -357,6 +379,26 @@ class BoardDiscoveryService:
         return metadata
 
     # -- per-source execution ---------------------------------------------
+
+    def _safe_discover_one(
+        self,
+        snapshot: _SourceSnapshot,
+        batch_id: uuid.UUID,
+    ) -> DiscoverySourceResult:
+        try:
+            return self._discover_one_source(snapshot, batch_id)
+        except Exception as exc:
+            logger.warning(
+                "Unexpected board discovery failure for source %s: %s",
+                snapshot.source_id,
+                type(exc).__name__,
+            )
+            return self._make_result(
+                snapshot,
+                run_id=None,
+                status="failed",
+                error=type(exc).__name__,
+            )
 
     @staticmethod
     def _grant_matches_snapshot(

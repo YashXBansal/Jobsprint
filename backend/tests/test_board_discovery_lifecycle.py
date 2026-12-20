@@ -17,7 +17,10 @@ from app.models.job import (
     JobSourcePosting,
     SourceExecutionLease,
 )
-from app.services.board_discovery_service import BoardDiscoveryService
+from app.services.board_discovery_service import (
+    BoardDiscoveryService,
+    DiscoverySourceResult,
+)
 from app.services.connectors.base import (
     BaseConnector,
     ConnectorSourceConfig,
@@ -1101,4 +1104,407 @@ def test_lease_token_not_leaked_in_run_metadata_result_or_error(
     assert token not in repr(run.execution_metadata)
     assert token not in (result.error or "")
     assert token not in (result.cleanup_error or "")
+    assert _alive_heartbeat_names() == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.5.5 Unit 2 - single-source entry point reaches existing lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_single_source_heartbeat_start_failure_marks_run_failed_and_releases_lease(
+    db_session, session_factory, monkeypatch
+):
+    source = _seed_source(db_session)
+    db_session.commit()
+    connector = _FakeConnector(postings=[_posting(1)])
+    board, _ingestion, _lease_service = _make_services(session_factory, connector)
+    monkeypatch.setattr(SourceLeaseHeartbeat, "start", lambda self: False)
+
+    result = board.discover_source(source.id)
+
+    assert isinstance(result, DiscoverySourceResult)
+    assert result.source_id == source.id
+    assert result.status == "failed"
+    assert result.error == "HeartbeatFailed"
+    assert result.run_id is not None
+    assert result.fetched == 0
+    assert result.cleanup_error is None
+    assert connector.fetch_count == 0
+
+    db_session.expire_all()
+    run = db_session.get(DiscoveryRun, result.run_id)
+    assert run is not None
+    assert run.source_id == source.id
+    assert run.status == "failed"
+    assert run.error_message == "HeartbeatFailed"
+    assert run.execution_metadata["terminal_failure"] == "HeartbeatFailed"
+    assert run.execution_metadata["unattempted_count"] == 0
+    refreshed = db_session.get(JobSource, source.id)
+    assert refreshed.last_checked_at is None
+    assert refreshed.last_success_at is None
+    assert refreshed.failure_count == 0
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert db_session.execute(select(JobSourcePosting)).scalars().all() == []
+    assert _alive_heartbeat_names() == []
+
+
+def test_single_source_lease_loss_during_finalization_uses_run_only_fallback(
+    db_session, session_factory
+):
+    source = _seed_source(db_session)
+    source_id = source.id
+    db_session.commit()
+
+    def fetch_fn(_config):
+        now = datetime.now(timezone.utc)
+        session = session_factory()
+        try:
+            lease = session.get(SourceExecutionLease, source_id)
+            lease.worker_id = "other-worker"
+            lease.lease_token = "other-token"
+            lease.lease_expires_at = now + timedelta(seconds=300)
+            lease.heartbeat_at = now
+            session.commit()
+        finally:
+            session.close()
+        return []
+
+    board, _ingestion, _lease_service = _make_services(
+        session_factory, _FakeConnector(fetch_fn=fetch_fn)
+    )
+
+    result = board.discover_source(source_id)
+
+    assert result.status == "failed"
+    assert result.error == "LeaseLost"
+    assert result.cleanup_error == "LeaseReleaseLost"
+    assert result.run_id is not None
+
+    db_session.expire_all()
+    run = db_session.get(DiscoveryRun, result.run_id)
+    assert run is not None
+    assert run.source_id == source_id
+    assert run.status == "failed"
+    assert run.error_message == "LeaseLost"
+    assert run.execution_metadata["terminal_failure"] == "LeaseLost"
+    refreshed = db_session.get(JobSource, source_id)
+    assert refreshed.last_checked_at is None
+    assert refreshed.last_success_at is None
+    assert refreshed.failure_count == 0
+    lease = db_session.get(SourceExecutionLease, source_id)
+    assert lease.worker_id == "other-worker"
+    assert lease.lease_token == "other-token"
+    assert _alive_heartbeat_names() == []
+
+
+@pytest.mark.parametrize(
+    "mutation,expected_error",
+    [
+        ("delete", "SourceNotFound"),
+        ("deactivate", "SourceInactive"),
+    ],
+)
+def test_single_source_removed_or_deactivated_after_load_skips_without_run(
+    db_session, session_factory, mutation, expected_error
+):
+    source = _seed_source(db_session)
+    source_id = source.id
+    db_session.commit()
+    connector = _FakeConnector(postings=[_posting(1)])
+    board, _ingestion, lease_service = _make_services(session_factory, connector)
+    real_acquire = lease_service.acquire
+
+    def acquire_after_state_change(requested_id):
+        session = session_factory()
+        try:
+            row = session.get(JobSource, requested_id)
+            assert row is not None
+            if mutation == "delete":
+                session.delete(row)
+            else:
+                row.is_active = False
+            session.commit()
+        finally:
+            session.close()
+        return real_acquire(requested_id)
+
+    lease_service.acquire = acquire_after_state_change
+
+    result = board.discover_source(source_id)
+
+    assert result.status == "skipped"
+    assert result.error == expected_error
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert result.cleanup_error is None
+    assert connector.fetch_count == 0
+    db_session.expire_all()
+    rows = db_session.execute(select(DiscoveryRun)).scalars().all()
+    assert rows == []
+    leases = db_session.execute(select(SourceExecutionLease)).scalars().all()
+    assert leases == []
+    if mutation == "delete":
+        assert db_session.get(JobSource, source_id) is None
+    else:
+        refreshed = db_session.get(JobSource, source_id)
+        assert refreshed.is_active is False
+        assert refreshed.last_checked_at is None
+        assert refreshed.last_success_at is None
+        assert refreshed.failure_count == 0
+    assert _alive_heartbeat_names() == []
+
+
+@pytest.mark.parametrize(
+    "change_kind,expected_error,metadata_key",
+    [
+        ("inactive", "SourceInactive", "source_inactive"),
+        (
+            "configuration",
+            "SourceConfigurationChanged",
+            "source_configuration_changed",
+        ),
+    ],
+)
+def test_single_source_state_change_during_fetch_is_terminal(
+    db_session,
+    session_factory,
+    change_kind,
+    expected_error,
+    metadata_key,
+):
+    source = _seed_source(db_session)
+    source_id = source.id
+    db_session.commit()
+
+    def mutate_source_before_postings(_config):
+        session = session_factory()
+        try:
+            row = session.get(JobSource, source_id)
+            if change_kind == "inactive":
+                row.is_active = False
+            else:
+                row.board_identifier = "changed-board"
+            session.commit()
+        finally:
+            session.close()
+        return [_posting(1), _posting(2), _posting(3)]
+
+    board, _ingestion, _lease_service = _make_services(
+        session_factory,
+        _FakeConnector(fetch_fn=mutate_source_before_postings),
+    )
+
+    result = board.discover_source(source_id)
+
+    assert result.status == "failed"
+    assert result.error == expected_error
+    assert result.run_id is not None
+    assert result.fetched == 3
+    assert result.failed == 1
+    assert result.inserted == 0
+
+    db_session.expire_all()
+    run = db_session.get(DiscoveryRun, result.run_id)
+    assert run is not None
+    assert run.status == "failed"
+    assert run.error_message == expected_error
+    assert run.fetched_count == 3
+    assert run.failed_count == 1
+    assert run.execution_metadata["terminal_failure"] == expected_error
+    assert run.execution_metadata[metadata_key] is True
+    assert run.execution_metadata["unattempted_count"] == 2
+    refreshed = db_session.get(JobSource, source_id)
+    assert refreshed.last_checked_at is None
+    assert refreshed.last_success_at is None
+    assert refreshed.failure_count == 0
+    if change_kind == "inactive":
+        assert refreshed.is_active is False
+    else:
+        assert refreshed.board_identifier == "changed-board"
+    assert db_session.execute(select(JobSourcePosting)).scalars().all() == []
+    lease = db_session.get(SourceExecutionLease, source_id)
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert _alive_heartbeat_names() == []
+
+
+def test_single_source_partial_posting_failure_returns_partial_result(
+    db_session, session_factory
+):
+    source = _seed_source(db_session)
+    source.failure_count = 2
+    db_session.commit()
+    bad = RawJobPosting(
+        external_job_id="bad-1",
+        title="",
+        source_url="https://boards.greenhouse.io/acme/jobs/bad-1",
+    )
+    good = _posting(1)
+    connector = _FakeConnector(postings=[bad, good])
+    board, _ingestion, _lease_service = _make_services(session_factory, connector)
+
+    result = board.discover_source(source.id)
+
+    assert result.status == "partial"
+    assert result.error == "PostingProcessingError"
+    assert result.run_id is not None
+    assert result.fetched == 2
+    assert result.inserted == 1
+    assert result.updated == 0
+    assert result.skipped == 0
+    assert result.failed == 1
+    assert result.cleanup_error is None
+
+    db_session.expire_all()
+    run = db_session.get(DiscoveryRun, result.run_id)
+    assert run is not None
+    assert run.status == "partial"
+    assert run.error_message == "PostingProcessingError"
+    assert run.fetched_count == 2
+    assert run.inserted_count == 1
+    assert run.failed_count == 1
+    refreshed = db_session.get(JobSource, source.id)
+    assert refreshed.failure_count == 0
+    assert refreshed.last_checked_at is not None
+    assert refreshed.last_success_at is not None
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert _alive_heartbeat_names() == []
+
+
+@pytest.mark.parametrize(
+    "release_behavior,expected_cleanup",
+    [
+        ("lease_lost", "LeaseReleaseLost"),
+        ("release_failed", "LeaseReleaseFailed"),
+        ("raises", "LeaseReleaseFailed"),
+    ],
+)
+def test_single_source_release_failure_preserves_committed_result(
+    db_session,
+    session_factory,
+    release_behavior,
+    expected_cleanup,
+):
+    source = _seed_source(db_session)
+    db_session.commit()
+    board, _ingestion, lease_service = _make_services(
+        session_factory, _FakeConnector(postings=[])
+    )
+
+    if release_behavior == "lease_lost":
+        lease_service.release = lambda grant: ReleaseOutcome(status="lease_lost")
+    elif release_behavior == "release_failed":
+        lease_service.release = lambda grant: ReleaseOutcome(
+            status="release_failed", error="ReleaseTimeout"
+        )
+    else:
+        def fail_release(_grant):
+            raise RuntimeError("release exploded")
+
+        lease_service.release = fail_release
+
+    result = board.discover_source(source.id)
+
+    assert result.status == "completed"
+    assert result.error is None
+    assert result.cleanup_error == expected_cleanup
+    db_session.expire_all()
+    run = db_session.get(DiscoveryRun, result.run_id)
+    assert run is not None
+    assert run.status == "completed"
+    assert run.error_message is None
+    refreshed = db_session.get(JobSource, source.id)
+    assert refreshed.last_checked_at is not None
+    assert refreshed.last_success_at is not None
+    assert _alive_heartbeat_names() == []
+
+
+def test_single_source_preserves_existing_cleanup_error_when_release_fails(
+    db_session, session_factory, monkeypatch
+):
+    source = _seed_source(db_session)
+    db_session.commit()
+    board, _ingestion, lease_service = _make_services(
+        session_factory, _FakeConnector(postings=[])
+    )
+    board._finalize_run_only = lambda **_kwargs: (
+        False,
+        "RunOnlyFallbackSkipped",
+    )
+    lease_service.release = lambda grant: ReleaseOutcome(status="lease_lost")
+    monkeypatch.setattr(SourceLeaseHeartbeat, "start", lambda self: False)
+
+    result = board.discover_source(source.id)
+
+    assert result.status == "failed"
+    assert result.error == "HeartbeatFailed"
+    assert result.cleanup_error == "RunOnlyFallbackSkipped; LeaseReleaseLost"
+    db_session.expire_all()
+    refreshed = db_session.get(JobSource, source.id)
+    assert refreshed.last_checked_at is None
+    assert refreshed.last_success_at is None
+    assert refreshed.failure_count == 0
+    assert _alive_heartbeat_names() == []
+
+
+def test_single_source_unexpected_exception_is_converted_by_safe_helper(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="a-board")
+    other = _seed_source(db_session, board_identifier="b-board")
+    db_session.commit()
+    connector = _FakeConnector(postings=[_posting(1)])
+    board, _ingestion, _lease_service = _make_services(session_factory, connector)
+
+    def explode(_snapshot, _batch_id):
+        raise RuntimeError("unexpected single-source failure")
+
+    board._discover_one_source = explode
+
+    result = board.discover_source(source.id)
+
+    assert isinstance(result, DiscoverySourceResult)
+    assert result.status == "failed"
+    assert result.error == "RuntimeError"
+    assert result.run_id is None
+    assert result.source_id == source.id
+    assert result.board_identifier == "a-board"
+    assert result.cleanup_error is None
+    assert connector.fetch_count == 0
+    db_session.expire_all()
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+    other_refreshed = db_session.get(JobSource, other.id)
+    assert other_refreshed.last_checked_at is None
+    assert other_refreshed.last_success_at is None
+    assert other_refreshed.failure_count == 0
+    assert _alive_heartbeat_names() == []
+
+
+@pytest.mark.parametrize("base_exception_type", [KeyboardInterrupt, SystemExit])
+def test_single_source_base_exception_is_not_swallowed(
+    db_session, session_factory, base_exception_type
+):
+    source = _seed_source(db_session)
+    db_session.commit()
+    board, _ingestion, _lease_service = _make_services(
+        session_factory, _FakeConnector(postings=[])
+    )
+
+    def abort(_snapshot, _batch_id):
+        raise base_exception_type()
+
+    board._discover_one_source = abort
+
+    with pytest.raises(base_exception_type):
+        board.discover_source(source.id)
+
+    db_session.expire_all()
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
     assert _alive_heartbeat_names() == []

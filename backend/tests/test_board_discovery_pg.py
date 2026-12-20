@@ -31,6 +31,21 @@ class _EmptyConnector(BaseConnector):
         return []
 
 
+class _BlockingConnector(BaseConnector):
+    def __init__(self, fetch_started, release_fetch):
+        super().__init__(sleep_func=lambda _s: None)
+        self._fetch_started = fetch_started
+        self._release_fetch = release_fetch
+        self.fetch_count = 0
+
+    def fetch_postings(self, config):
+        self.fetch_count += 1
+        self._fetch_started.set()
+        if not self._release_fetch.wait(timeout=10.0):
+            raise TimeoutError("Timed out waiting for concurrent discovery release.")
+        return []
+
+
 def _seed_source(factory, *, board="acme") -> JobSource:
     session = factory()
     try:
@@ -58,6 +73,24 @@ def _pg_service(factory, worker_id="pg-worker-1", lock_timeout_ms=2000):
         renewal_statement_timeout_ms=5000,
         renewal_lock_timeout_ms=lock_timeout_ms,
     )
+
+
+def _pg_board_service(factory, *, worker_id, connector):
+    lease_service = _pg_service(factory, worker_id=worker_id)
+    ingestion = JobIngestionService(
+        session_factory=factory,
+        connector_factory=lambda _provider, _region: connector,
+        normalizer=JobNormalizer(),
+        classifier=EntryLevelClassifier(),
+        lease_service=lease_service,
+    )
+    board = BoardDiscoveryService(
+        session_factory=factory,
+        ingestion_service=ingestion,
+        lease_service=lease_service,
+        clock=lambda: datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc),
+    )
+    return board
 
 
 def _expire_lease(factory, source_id):
@@ -326,3 +359,104 @@ def test_pg_finalization_source_lock_blocks_acquire_until_commit(
             thread.join(timeout=5.0)
         poster.close()
     assert owner.release(grant).status == "released"
+
+
+@pytest.mark.pg
+def test_pg_concurrent_discover_source_same_source_yields_one_active_owner(
+    pg_test_session_factory,
+):
+    source = _seed_source(pg_test_session_factory, board="single-concurrent")
+    fetch_started = threading.Event()
+    release_fetch = threading.Event()
+    connector = _BlockingConnector(fetch_started, release_fetch)
+    boards = {
+        "a": _pg_board_service(
+            pg_test_session_factory,
+            worker_id="pg-single-a",
+            connector=connector,
+        ),
+        "b": _pg_board_service(
+            pg_test_session_factory,
+            worker_id="pg-single-b",
+            connector=connector,
+        ),
+    }
+    barrier = threading.Barrier(2)
+    results = {}
+    errors = []
+    result_lock = threading.Lock()
+    first_finished = threading.Event()
+
+    def run(name, board):
+        try:
+            barrier.wait(timeout=5.0)
+            result = board.discover_source(source.id)
+            with result_lock:
+                results[name] = result
+        except BaseException as exc:
+            with result_lock:
+                errors.append(exc)
+        finally:
+            first_finished.set()
+
+    threads = [
+        threading.Thread(target=run, args=(name, boards[name]))
+        for name in ("a", "b")
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        assert fetch_started.wait(timeout=10.0)
+        # The lease owner is held inside fetch_postings. The competing caller
+        # must complete with AlreadyLeased before the owner is released.
+        assert first_finished.wait(timeout=10.0)
+        session = pg_test_session_factory()
+        try:
+            active_lease = session.get(SourceExecutionLease, source.id)
+            assert active_lease.worker_id in {"pg-single-a", "pg-single-b"}
+            assert active_lease.lease_token is not None
+        finally:
+            session.close()
+    finally:
+        release_fetch.set()
+        for thread in threads:
+            thread.join(timeout=20.0)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert set(results) == {"a", "b"}
+    statuses = sorted(result.status for result in results.values())
+    assert statuses == ["completed", "skipped"]
+    completed = next(
+        result for result in results.values() if result.status == "completed"
+    )
+    skipped = next(
+        result for result in results.values() if result.status == "skipped"
+    )
+    assert completed.error is None
+    assert completed.cleanup_error is None
+    assert completed.run_id is not None
+    assert skipped.error == "AlreadyLeased"
+    assert skipped.run_id is None
+    assert skipped.cleanup_error is None
+    assert connector.fetch_count == 1
+
+    session = pg_test_session_factory()
+    try:
+        runs = session.execute(select(DiscoveryRun)).scalars().all()
+        assert len(runs) == 1
+        run = runs[0]
+        assert run.id == completed.run_id
+        assert run.source_id == source.id
+        assert run.status == "completed"
+        assert run.error_message is None
+        refreshed = session.get(JobSource, source.id)
+        assert refreshed.last_checked_at is not None
+        assert refreshed.last_success_at is not None
+        assert refreshed.failure_count == 0
+        lease = session.get(SourceExecutionLease, source.id)
+        assert lease.worker_id is None
+        assert lease.lease_token is None
+        assert lease.lease_expires_at is None
+    finally:
+        session.close()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
+import uuid
 
 import pytest
 from sqlalchemy import select
@@ -25,7 +26,9 @@ from app.models.job import (
 from app.services.board_discovery_service import (
     BoardDiscoveryService,
     BoardDiscoverySummary,
+    DiscoverySourceNotFoundError,
     DiscoverySourceResult,
+    SourceNotDiscoverableError,
 )
 from app.services.connectors.base import (
     BaseConnector,
@@ -1099,3 +1102,302 @@ def test_source_configuration_change_during_fetch_fails_finalization(
     assert run.status == "failed"
     assert run.error_message == "SourceConfigurationChanged"
     assert run.execution_metadata["source_configuration_changed"] is True
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.5.5 Unit 2 - public per-source discovery API
+# ---------------------------------------------------------------------------
+
+
+def test_discover_source_happy_path_returns_result_updates_health_and_releases_lease(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="acme")
+    source.failure_count = 3
+    other = _seed_source(db_session, board_identifier="other-board")
+    db_session.commit()
+    postings = [
+        _posting(
+            external_job_id="single-1",
+            source_url="https://boards.greenhouse.io/acme/jobs/single-1",
+        ),
+        _posting(
+            external_job_id="single-2",
+            source_url="https://boards.greenhouse.io/acme/jobs/single-2",
+        ),
+    ]
+    recorded_configs: list = []
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=postings)},
+        clock=_FixedClock(datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)),
+        recorded_configs=recorded_configs,
+    )
+
+    result = svc.discover_source(source.id)
+
+    assert isinstance(result, DiscoverySourceResult)
+    assert result.source_id == source.id
+    assert result.ats_provider == "greenhouse"
+    assert result.api_region == "global"
+    assert result.board_identifier == "acme"
+    assert result.status == "completed"
+    assert result.run_id is not None
+    assert result.fetched == 2
+    assert result.inserted == 2
+    assert result.updated == 0
+    assert result.skipped == 0
+    assert result.failed == 0
+    assert result.error is None
+    assert result.cleanup_error is None
+    assert recorded_configs == [("greenhouse", "global")]
+
+    db_session.expire_all()
+    run = db_session.get(DiscoveryRun, result.run_id)
+    assert run is not None
+    assert run.source_id == source.id
+    assert run.status == "completed"
+    assert run.fetched_count == 2
+    assert run.inserted_count == 2
+    assert run.failed_count == 0
+    runs = db_session.execute(select(DiscoveryRun)).scalars().all()
+    assert [r.source_id for r in runs] == [source.id]
+
+    refreshed = db_session.get(JobSource, source.id)
+    assert refreshed.failure_count == 0
+    assert refreshed.last_checked_at is not None
+    assert refreshed.last_success_at is not None
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert lease.lease_expires_at is None
+    assert lease.heartbeat_at is None
+
+    other_refreshed = db_session.get(JobSource, other.id)
+    assert other_refreshed.last_checked_at is None
+    assert other_refreshed.last_success_at is None
+    assert other_refreshed.failure_count == 0
+    assert db_session.get(SourceExecutionLease, other.id) is None
+    assert len(db_session.execute(select(JobSourcePosting)).scalars().all()) == 2
+
+
+def test_discover_source_uses_shared_snapshot_normalization(
+    db_session, session_factory
+):
+    source = _seed_source(
+        db_session,
+        provider=" Greenhouse ",
+        api_region=" EU ",
+        board_identifier=" board-1 ",
+        company_name=" Acme Corp ",
+    )
+    db_session.commit()
+    recorded_configs: list = []
+    connector = _FakeConnector(postings=[], record_configs=recorded_configs)
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": connector},
+    )
+
+    result = svc.discover_source(source.id)
+
+    assert result.status == "completed"
+    assert result.ats_provider == "greenhouse"
+    assert result.api_region == "eu"
+    assert result.board_identifier == "board-1"
+    assert len(recorded_configs) == 1
+    config = recorded_configs[0]
+    assert config.ats_provider == "greenhouse"
+    assert config.api_region == "eu"
+    assert config.board_identifier == "board-1"
+    assert config.company_name == "Acme Corp"
+
+
+def test_discover_source_missing_raises_not_found_without_lease_or_run(
+    db_session, session_factory
+):
+    missing_id = uuid.uuid4()
+    recorded_configs: list = []
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        recorded_configs=recorded_configs,
+    )
+
+    with pytest.raises(DiscoverySourceNotFoundError):
+        svc.discover_source(missing_id)
+
+    assert recorded_configs == []
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "board_identifier": None,
+            "careers_url": "https://acme.example.com/careers",
+        },
+        {"board_identifier": "   "},
+        {"provider": "   "},
+        {"company_name": "   "},
+    ],
+)
+def test_discover_source_not_discoverable_raises_without_lease_or_run(
+    db_session, session_factory, overrides
+):
+    source = _seed_source(db_session, **overrides)
+    db_session.commit()
+    recorded_configs: list = []
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        recorded_configs=recorded_configs,
+    )
+
+    with pytest.raises(SourceNotDiscoverableError):
+        svc.discover_source(source.id)
+
+    assert recorded_configs == []
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+    db_session.expire_all()
+    unchanged = db_session.get(JobSource, source.id)
+    assert unchanged.last_checked_at is None
+    assert unchanged.last_success_at is None
+    assert unchanged.failure_count == 0
+
+
+def test_discover_source_inactive_returns_skipped_without_run(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="inactive", is_active=False)
+    db_session.commit()
+    recorded_configs: list = []
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        recorded_configs=recorded_configs,
+    )
+
+    result = svc.discover_source(source.id)
+
+    assert result.status == "skipped"
+    assert result.error == "SourceInactive"
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert result.inserted == 0
+    assert result.updated == 0
+    assert result.skipped == 0
+    assert result.failed == 0
+    assert result.cleanup_error is None
+    assert recorded_configs == []
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+    db_session.expire_all()
+    unchanged = db_session.get(JobSource, source.id)
+    assert unchanged.last_checked_at is None
+    assert unchanged.last_success_at is None
+    assert unchanged.failure_count == 0
+
+
+def test_discover_source_already_leased_returns_skipped_without_run(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="leased")
+    db_session.commit()
+    recorded_configs: list = []
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        recorded_configs=recorded_configs,
+    )
+    acquired = svc._lease_service.acquire(source.id)
+    assert acquired.status == "acquired"
+    assert acquired.grant is not None
+
+    result = svc.discover_source(source.id)
+
+    assert result.status == "skipped"
+    assert result.error == "AlreadyLeased"
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert recorded_configs == []
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    db_session.expire_all()
+    unchanged = db_session.get(JobSource, source.id)
+    assert unchanged.last_checked_at is None
+    assert unchanged.last_success_at is None
+    assert unchanged.failure_count == 0
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease.worker_id is not None
+    assert lease.lease_token is not None
+    svc._lease_service.release(acquired.grant)
+
+
+@pytest.mark.parametrize("invalid_source_id", ["not-a-uuid", None, 123])
+def test_discover_source_rejects_non_uuid_without_database_side_effects(
+    db_session, session_factory, invalid_source_id
+):
+    recorded_configs: list = []
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        recorded_configs=recorded_configs,
+    )
+
+    with pytest.raises(TypeError, match="uuid.UUID"):
+        svc.discover_source(invalid_source_id)
+
+    assert recorded_configs == []
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+
+
+def test_batch_discovery_selection_ordering_and_aggregation_remain_unchanged(
+    db_session, session_factory
+):
+    first = _seed_source(
+        db_session, provider="greenhouse", board_identifier="a-board"
+    )
+    second = _seed_source(
+        db_session, provider="greenhouse", board_identifier="b-board"
+    )
+    third = _seed_source(db_session, provider="lever", board_identifier="a-board")
+    _seed_source(db_session, provider="greenhouse", board_identifier="inactive", is_active=False)
+    db_session.commit()
+    recorded_configs: list = []
+    svc = _service(
+        session_factory,
+        connectors_by_provider={
+            "greenhouse": _FakeConnector(postings=[]),
+            "lever": _FakeConnector(postings=[]),
+        },
+        recorded_configs=recorded_configs,
+    )
+
+    summary = svc.discover_active_sources()
+
+    assert isinstance(summary, BoardDiscoverySummary)
+    assert [r.source_id for r in summary.results] == [
+        first.id,
+        second.id,
+        third.id,
+    ]
+    assert summary.sources_processed == 3
+    assert summary.sources_succeeded == 3
+    assert summary.sources_failed == 0
+    assert summary.sources_skipped == 0
+    assert (
+        summary.sources_processed
+        == summary.sources_succeeded
+        + summary.sources_failed
+        + summary.sources_skipped
+    )
+    assert recorded_configs == [
+        ("greenhouse", "global"),
+        ("greenhouse", "global"),
+        ("lever", "global"),
+    ]
