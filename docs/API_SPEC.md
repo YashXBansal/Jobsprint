@@ -4,9 +4,9 @@
 **Documentation UI:** `http://localhost:8000/api/v1/docs`
 **OpenAPI schema:** `http://localhost:8000/api/v1/openapi.json`
 **Latest evidenced live schema check:** 10 December 2026
-**Documentation update:** 16 December 2026
+**Documentation update:** 20 December 2026
 
-This specification separates HTTP routes observed in the running FastAPI application's OpenAPI schema from service-layer capabilities, schema/DTO definitions, CLI tooling, and frontend consumption. The live OpenAPI schema is authoritative for the registered HTTP contract. The 7 December 2026 route inventory is retained below as a historical record; the three Jobs API routes were confirmed in the running application's `/api/v1/openapi.json` on 10 December 2026. The initial frontend integration (Phase 2.3), catalogue/dossier work (Phase 2.4), authentication resilience (`19fd2a2`), and Phase 2.5.1–2.5.3 did not add or change backend HTTP routes. In particular, `BoardDiscoveryService` is an in-process service, and source-registry synchronization is a CLI; neither is a public HTTP endpoint. The three Jobs API paths below remain the latest evidenced live Jobs API contract.
+This specification separates HTTP routes observed in the running FastAPI application's OpenAPI schema from service-layer capabilities, schema/DTO definitions, CLI tooling, and frontend consumption. The live OpenAPI schema is authoritative for the registered HTTP contract. The 7 December 2026 route inventory is retained below as a historical record; the three Jobs API routes were confirmed in the running application's `/api/v1/openapi.json` on 10 December 2026. The initial frontend integration (Phase 2.3), catalogue/dossier work (Phase 2.4), authentication resilience (`19fd2a2`), and Phase 2.5.1–2.5.4 did not add or change backend HTTP routes. `BoardDiscoveryService` and `SourceExecutionLeaseService` are service-layer components invoked in-process, and source-registry synchronization is a CLI; none is a public HTTP endpoint. The three Jobs API paths below remain the latest evidenced live Jobs API contract.
 
 ## 1. Live, Runtime-Verified Routes
 
@@ -152,9 +152,15 @@ The URL resolver in `backend/app/services/job_url_resolver.py` accepts allowlist
 
 `backend/app/services/board_discovery_service.py` selects active registered board sources, snapshots their configuration, closes the database session before network I/O, and fetches postings through the corresponding connector's `fetch_postings()` method. It creates a batch identifier and one `DiscoveryRun` per source, then persists each posting independently through `JobIngestionService`. Per-source telemetry records inserted, updated, skipped, and failed postings, final run status, fetch/finalization timestamps, and sanitized diagnostics. Source finalization rechecks the active flag and full source identity before updating run/health state.
 
-The board-discovery service is callable in-process; it is not scheduled, exposed as an HTTP endpoint, or run by a dedicated worker. It does not acquire `SourceExecutionLease`, dispatch `TransactionalOutbox` events, detect missing postings, or close/reopen postings. During discovery, an existing `closed_at` value is preserved. These Phase 2.5.2–2.5.3 changes added no database migration; the recorded migration head remains `0007`.
+#### Distributed source execution coordination — Phase 2.5.4
 
-Phase 2.2.4 routes remain the three Jobs API routes confirmed in the live server's OpenAPI schema on 10 December 2026. Phase 2.5.3 adds service-layer orchestration only. The 16 December 2026 full backend regression passed with 720 passed and 2 skipped; focused discovery/ingestion/source-registry tests passed 153 tests. One user-run live manual-ingestion smoke test succeeded earlier; the new discovery tests do not establish broad live-provider certification or recurring polling.
+`backend/app/services/source_execution_lease_service.py` implements source lease acquisition, database-time renewal, grant validation/fencing, and conditional release using the existing `SourceExecutionLease` table. `backend/app/services/source_lease_heartbeat.py` manages periodic renewal for a discovery invocation. `BoardDiscoveryService` acquires a lease before creating a run/fetching a board, verifies the grant identity against the original source snapshot, and passes the grant to `JobIngestionService` so every discovery persistence attempt/retry is fenced. Manual ATS URL ingestion remains lease-independent.
+
+The lifecycle stops and joins the heartbeat before normal finalization/release. Fenced finalization commits the `DiscoveryRun` and source-health changes together only when ownership and source identity are valid. Terminal failures and finalization errors use a guarded run-only fallback that does not update source health. If a heartbeat thread remains alive after the bounded join, lease release is withheld and cleanup failure is surfaced. Result summaries include skipped-source accounting and a separate cleanup-error field.
+
+The service remains callable in-process; it is not scheduled, exposed as an HTTP endpoint, or run by a dedicated worker. Phase 2.5.4 added no ORM model or Alembic migration: it reuses the lease table from migration `0005`, and the recorded migration head remains `0007`. The `TransactionalOutbox` table exists but no producer/dispatcher lifecycle is operational. Discovery still preserves existing `closed_at` values and does not infer closure from a missing posting.
+
+Phase 2.2.4 routes remain the three Jobs API routes confirmed in the live server's OpenAPI schema on 10 December 2026. Phase 2.5.1–2.5.4 added service-layer capabilities only; they did not change the HTTP contract. The latest full backend regression on 20 December 2026 passed with **823 passed, 0 failed, 18 warnings**; the focused Phase 2.5.3–2.5.4 suite passed **165 tests**. Automated discovery tests use mocked connector responses and do not establish broad live-provider certification or recurring polling.
 
 ### Current Phase 2 numbering
 
@@ -181,6 +187,7 @@ Phase 2.2.4 routes remain the three Jobs API routes confirmed in the live server
 | **2.5.1** | ATS board-fetch and ingestion primitives                                                                                                  | Complete                                                             |
 | **2.5.2** | Manifest-driven source registry and synchronization CLI                                                                                   | Complete                                                             |
 | **2.5.3** | In-process board discovery, persistence, and `DiscoveryRun` telemetry                                                                     | Complete; `895c119`                                                  |
+| **2.5.4** | Distributed source leases, grant fencing, and heartbeat lifecycle                                                                         | Complete; `34a3a88`                                                  |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                              | Planned                                                              |
 | **2.7**   | Job alerts and notifications                                                                                                              | Planned                                                              |
 
@@ -220,17 +227,18 @@ The term **manual ATS URL ingestion** refers to submitting a supported Greenhous
 - **2.2.2 complete:** targeted provider retrieval for the resolved posting.
 - **2.2.3 complete:** orchestration, normalization/classification integration, source/job/posting persistence, idempotency, and atomic rollback behavior (`JobIngestionService`).
 - **2.2.4 implemented and verified (10 December 2026: 20 focused API tests, 566-test backend regression, live OpenAPI route inspection):** authenticated HTTP routes (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registration in the versioned router.
-- **2.2.5 complete:** deterministic end-to-end integration tests using `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and the 575-test full backend regression at the 11 December checkpoint. One user-run live manual-ingestion smoke test later succeeded; broad provider certification remains pending. Board-level discovery is now implemented as an on-demand in-process service in Phase 2.5.3, but recurring scheduling and background worker orchestration are not implemented. The initial frontend integration is Phase 2.3 (`494e36e`); the expanded catalogue, filters, and dossier are complete under Phase 2.4.1–2.4.4.
+- **2.2.5 complete:** deterministic end-to-end integration tests using `httpx.MockTransport`, PostgreSQL concurrency and bounded-retry tests, and the 575-test full backend regression at the 11 December checkpoint. One user-run live manual-ingestion smoke test later succeeded; broad provider certification remains pending. Board-level discovery is now implemented as an on-demand in-process service in Phase 2.5.3, with source lease/heartbeat coordination added in Phase 2.5.4; recurring scheduling and background worker orchestration are not implemented. The initial frontend integration is Phase 2.3 (`494e36e`); the expanded catalogue, filters, and dossier are complete under Phase 2.4.1–2.4.4.
 
 Generic JSON-LD `JobPosting` extraction, OpenGraph extraction, and arbitrary career-page scraping are not implemented by the supported-ATS resolver.
 
-### Latest regression evidence — 16 December 2026
+### Latest regression evidence — 20 December 2026
 
-- Full backend suite: **720 passed, 2 skipped, 0 failed, 3 warnings** (587.18s).
-- Focused Phase 2.5.3 command covering `test_board_discovery_service.py`, `test_job_ingestion_service.py`, `test_source_registry.py`, and `test_cli_sync_sources.py`: **153 passed, 0 failed, 2 warnings** (233.38s).
-- The focused result covers the in-process discovery service, ingestion compatibility, source-registry behavior, and registry CLI tests.
-- Frontend lint, typecheck, and production build were last recorded as passing on 15 December 2026 after the authentication-resilience change; they were not rerun as part of the 16 December backend discovery change.
-- The Jobs API route list is unchanged. The latest evidenced live OpenAPI confirmation remains 10 December 2026; Phase 2.5.1–2.5.3 did not add or change HTTP routes.
+- Full backend suite: **823 passed, 0 failed, 18 warnings** (801.84s; process exit code `0`). The isolated PostgreSQL test database was supplied through `JOBSPRINT_TEST_DATABASE_URL`, so PostgreSQL-gated tests ran.
+- Focused Phase 2.5.3–2.5.4 suite: **165 passed, 0 failed, 17 warnings** (373.46s; process exit code `0`), covering leases, ingestion compatibility, discovery service behavior, heartbeat/lifecycle tests, and PostgreSQL integration.
+- The expired-lease takeover/stale-owner fencing PostgreSQL test also passed independently (**1 passed**, 1.36s) after correcting a test-session autobegin issue.
+- Frontend lint, typecheck, and production build were last recorded as passing on 15 December 2026; they were not rerun as part of the backend-only Phase 2.5.4 commit.
+- The Jobs API route list is unchanged. The latest evidenced live OpenAPI confirmation remains 10 December 2026; Phase 2.5.1–2.5.4 did not add or change HTTP routes.
+- Commit `34a3a88` (`feat(discovery): add distributed source lease lifecycle`) was pushed to `origin/main` on 20 December 2026.
 
 ## 4. Geographic Reference Data
 

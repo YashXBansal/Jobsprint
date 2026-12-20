@@ -6,19 +6,19 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 ## Current Project Status
 
-**Documentation snapshot:** 16 December 2026
+**Documentation snapshot:** 20 December 2026
 
-**Latest pushed application commit:** `895c119` — `feat(discovery): add in-process ATS board discovery`
+**Latest pushed application commit:** `34a3a88` — `feat(discovery): add distributed source lease lifecycle`
 
-**Git state (16 December 2026):** the user confirmed that `895c119` was pushed successfully from `main` to `origin/main` (`636c9d3..895c119`). The last pre-push working-tree check showed only the machine-specific `frontend/next.config.mjs` modification; that file was not included in the commit. A post-push working-tree check has not yet been recorded.
+**Git state (20 December 2026):** the user confirmed that `34a3a88` was pushed successfully from `main` to `origin/main` (`4bebbdc..34a3a88`). The commit contains the Phase 2.5.4 backend implementation and tests. At the post-push check before this documentation refresh, `git status --short` showed only the local, uncommitted machine-specific `frontend/next.config.mjs` `allowedDevOrigins` entry; it was intentionally excluded from the commit.
 
-**Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). The latest backend discovery milestone is `895c119`.
+**Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). The latest backend discovery milestones are `895c119` (in-process board discovery) and `34a3a88` (distributed source lease lifecycle).
 
-**Recorded Alembic migration head:** `0007` (unchanged by Phase 2.5.1–2.5.3)
+**Recorded Alembic migration head:** `0007` (unchanged by Phase 2.5.1–2.5.4; the lease table was introduced by the existing `0005` migration)
 
-**Latest full backend regression (16 December 2026):** 720 passed, 2 skipped, 0 failed, 3 warnings (587.18s).
+**Latest full backend regression (20 December 2026):** 823 passed, 0 failed, 18 warnings (801.84s). The full run set `JOBSPRINT_TEST_DATABASE_URL` to the isolated `jobsprint_test` PostgreSQL database so PostgreSQL-gated tests executed.
 
-**Focused Phase 2.5.3 regression (16 December 2026):** 153 passed, 0 failed, 2 warnings across board discovery, ingestion, source registry, and source-registry CLI tests.
+**Focused Phase 2.5.3–2.5.4 regression (20 December 2026):** 165 passed, 0 failed, 17 warnings (373.46s) across source leases, job-ingestion compatibility, board discovery, heartbeat/lifecycle behavior, and PostgreSQL integration tests.
 
 **Latest frontend validation (15 December 2026):** `npm run lint`, `npm run typecheck`, and `npm run build` passed after the authentication-resilience changes. The production build compiled the catalogue and dossier routes successfully. The build continues to emit a non-failing Next.js 16.5.1 warning that React 18 support is deprecated and React 19 is required before Next.js 17.
 
@@ -60,7 +60,8 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.5.1 — ATS board-fetch foundation:** complete; Greenhouse, Lever, and Ashby expose board-posting retrieval through `fetch_postings()`, with connector retry/backoff behavior and deterministic normalization/classification primitives.
 - **Phase 2.5.2 — Source registry:** complete and pushed before `895c119`; manifest-driven source validation/synchronization and the `sync_sources` CLI are implemented.
 - **Phase 2.5.3 — In-process board discovery:** complete and pushed in `895c119`; `BoardDiscoveryService` fetches active registered boards, persists per-source `DiscoveryRun` telemetry, and ingests each posting independently through `JobIngestionService`.
-- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.3 did not add backend HTTP routes or database migrations. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
+- **Phase 2.5.4 — Distributed source execution coordination:** complete and pushed in `34a3a88`; discovery uses `SourceExecutionLeaseService` for acquisition, renewal, grant validation/fencing, and safe release, with a heartbeat lifecycle and run-only fallback for terminal/cleanup failures.
+- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.4 did not add backend HTTP routes or database migrations. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
 
 ### Current milestone and remaining work
 
@@ -68,10 +69,10 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.2.1–2.2.5:** complete — supported ATS URL resolution, targeted retrieval, ingestion service, authenticated Jobs API, and deterministic/DB integration regression.
 - **Phase 2.3:** complete for the initial frontend integration and manual submission scope (`494e36e`). Its original proposed sub-phases 2.3.3–2.3.6 were moved into the more detailed Phase 2.4 delivery plan, not silently dropped; their delivery mapping is documented below.
 - **Phase 2.4.1–2.4.4:** complete — catalogue, filters, dossier, and browser-verified integration/regression.
-- **Phase 2.5.1–2.5.3:** complete — ATS board-fetch primitives, manifest-driven source registry/CLI, and the in-process board-discovery/persistence/telemetry service.
-- **Latest pushed commit:** `895c119` — in-process ATS board discovery. The user-confirmed push advanced `origin/main` from `636c9d3` to `895c119`.
-- **Phase 2.5 remains in progress.** In-process discovery can be invoked by application code, but recurring scheduling, a dedicated worker, operational source leases, transactional-outbox dispatch, and automatic posting-closure policy are not yet implemented.
-- **Next engineering scope within Phase 2.5:** design and implement the operational runtime (scheduler/worker, lease and outbox lifecycle), then separately specify safe stale/closure semantics and repeatable live-provider verification.
+- **Phase 2.5.1–2.5.4:** complete — ATS board-fetch primitives, manifest-driven source registry/CLI, in-process board discovery, and distributed source execution leases with heartbeat/fencing.
+- **Latest pushed commit:** `34a3a88` — distributed source lease lifecycle. The user-confirmed push advanced `origin/main` from `4bebbdc` to `34a3a88`.
+- **Phase 2.5 remains in progress.** Discovery and source execution coordination are implemented as an explicitly invoked in-process service path. A recurring scheduler, dedicated discovery worker/deployment, transactional-outbox producer/dispatcher, automatic posting-closure policy, and broad live-provider certification are not yet implemented.
+- **Next engineering scope within Phase 2.5:** design and implement the scheduled runtime and outbox lifecycle, then separately specify safe stale/closure semantics and repeatable live-provider verification.
 - **Phase 2.6:** candidate-job matching and relevance ranking — planned after automated ingestion is operational.
 - **Phase 2.7:** job alerts and notifications — planned.
 - **Later:** application preparation/tracking and human-approved application automation — planned; automatic submission is not implemented.
@@ -103,10 +104,11 @@ The canonical sequence below preserves the frontend integration milestone **2.3*
 | **2.4.2** | Classification/provider filters and filter-aware pagination                                                                                   | Complete (`39bedf8`)                                                                                             |
 | **2.4.3** | Frontend job dossier                                                                                                                          | Complete (`d205f6a`)                                                                                             |
 | **2.4.4** | Catalogue/dossier integration and browser regression                                                                                          | Complete; browser-verified 15 December 2026                                                                      |
-| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **In progress** — in-process discovery delivered; runtime automation remains                                     |
+| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **In progress** — service-layer discovery/coordination delivered; scheduled runtime remains                      |
 | **2.5.1** | ATS board-fetch and ingestion primitives                                                                                                      | Complete                                                                                                         |
 | **2.5.2** | Manifest-driven source registry and synchronization CLI                                                                                       | Complete                                                                                                         |
 | **2.5.3** | In-process board discovery, per-posting persistence, and `DiscoveryRun` telemetry                                                             | Complete; pushed in `895c119`                                                                                    |
+| **2.5.4** | Distributed source execution leases, grant fencing, and heartbeat lifecycle                                                                   | Complete; pushed in `34a3a88`                                                                                    |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                                  | Planned                                                                                                          |
 | **2.7**   | Job alerts and notifications                                                                                                                  | Planned                                                                                                          |
 | **Later** | Human-approved application automation                                                                                                         | Planned                                                                                                          |
@@ -328,7 +330,26 @@ Verification on 16 December 2026:
 
 - Focused command covering board discovery, ingestion, source registry, and registry CLI tests: **153 passed, 0 failed, 2 warnings**.
 - Full backend suite: **720 passed, 2 skipped, 0 failed, 3 warnings**.
-- The 2.5.3 implementation is an in-process service, not a scheduled job or HTTP endpoint. No dedicated discovery worker, scheduler, lease coordinator, or transactional-outbox dispatcher is operational yet.
+- The 2.5.3 implementation is an in-process service, not a scheduled job or HTTP endpoint. Phase 2.5.4 adds lease coordination, but no dedicated discovery worker, scheduler, or transactional-outbox dispatcher is operational yet.
+
+#### Phase 2.5.4 — Distributed source execution coordination (complete; `34a3a88`)
+
+`backend/app/services/source_execution_lease_service.py` and `backend/app/services/source_lease_heartbeat.py` add lease ownership and fencing to the existing discovery lifecycle. The existing `SourceExecutionLease` table from migration `0005` is reused; this milestone added no ORM model or Alembic migration.
+
+- Acquires one source lease before creating a `DiscoveryRun` and fetching the registered board. Acquisition distinguishes already-leased/inactive/missing sources from acquisition failures and skips without creating a run where appropriate.
+- Captures an immutable source-configuration snapshot and verifies the acquired grant's provider, region, board identifier, and company identity against that snapshot before making the ATS request.
+- Renews leases through a dedicated heartbeat thread. A synchronized admission/stop gate prevents new renewals or posting admissions after shutdown/terminal failure; database work, network I/O, waits, and thread joins occur outside the gate lock.
+- Fences every discovery posting-persistence attempt through `JobIngestionService` grant validation, including bounded retry attempts. Manual ATS URL ingestion remains independent of leases.
+- Fences finalization before changing source health. Successful normal finalization updates the `DiscoveryRun` and source health in one transaction. Lease/heartbeat/validation/terminal failures use a separate run-only fallback that does not update source health.
+- Stops and joins the heartbeat before normal finalization and release. If the heartbeat thread remains alive after the bounded join, the service reports cleanup failure, does not release the lease, and uses the run-only fallback so a potentially live owner cannot be treated as cleanly released.
+- Exposes cleanup errors separately from the primary source failure and includes skipped-source accounting in the batch summary. Lease tokens are not exposed in logs, errors, result objects, or execution metadata.
+
+Verification on 20 December 2026:
+
+- Focused Phase 2.5.3–2.5.4 suite: **165 passed, 0 failed, 17 warnings** (373.46s), including PostgreSQL integration tests.
+- Full backend suite: **823 passed, 0 failed, 18 warnings** (801.84s), with PostgreSQL-gated tests enabled through the isolated `jobsprint_test` database.
+- Commit `34a3a88` (`feat(discovery): add distributed source lease lifecycle`) was pushed to `origin/main`.
+- This remains an in-process callable service. No recurring scheduler, dedicated discovery worker, production runtime composition root, or transactional-outbox dispatcher is claimed as operational. No HTTP route or migration was added in Phase 2.5.4.
 
 ## Technology Stack
 
@@ -458,14 +479,14 @@ docker compose exec backend alembic current
 # Check ORM/migration drift
 docker compose exec backend alembic check
 
-# Full backend tests
-docker compose exec backend pytest -q
+# Full backend tests (includes PostgreSQL-gated tests against isolated jobsprint_test)
+docker compose exec backend sh -c 'JOBSPRINT_TEST_DATABASE_URL="${DATABASE_URL%/*}/jobsprint_test" pytest -q'
 
 # Focused ATS connector and URL resolver tests
 docker compose exec backend pytest tests/test_ashby_connector.py tests/test_greenhouse_connector.py tests/test_lever_connector.py tests/test_job_url_resolver.py -v
 
-# Phase 2.5.3 discovery / ingestion / source-registry regression
-docker compose exec backend pytest -v tests/test_board_discovery_service.py tests/test_job_ingestion_service.py tests/test_source_registry.py tests/test_cli_sync_sources.py
+# Phase 2.5.3–2.5.4 lease / heartbeat / discovery regression (PostgreSQL-gated tests enabled)
+docker compose exec backend sh -c 'JOBSPRINT_TEST_DATABASE_URL="${DATABASE_URL%/*}/jobsprint_test" pytest -q tests/test_source_execution_lease_service.py tests/test_job_ingestion_service.py tests/test_board_discovery_service.py tests/test_source_lease_heartbeat.py tests/test_board_discovery_lifecycle.py tests/test_board_discovery_pg.py'
 
 # Source registry manifest validation (dry-run only; review manifest first)
 docker compose exec backend python -m app.cli.sync_sources --manifest data/sources/manifest.example.json --dry-run
@@ -480,9 +501,8 @@ git diff --cached --check
 
 ## Remaining Phase 2.5 Work
 
-- **Scheduling and runtime:** add a scheduler and dedicated worker execution path for the existing in-process `BoardDiscoveryService`; define deployment and concurrency behavior. No recurring polling is running today.
-- **Execution coordination:** operationalize `SourceExecutionLease` for single-flight/lease ownership and expiry/recovery. Its table currently exists only as a database foundation; Phase 2.5.3 does not acquire or renew leases.
-- **Transactional outbox:** implement the outbox producer/dispatcher lifecycle, delivery retries, idempotent consumers, and operational observability. The table exists, but the dispatcher is not implemented.
+- **Scheduling and runtime:** add a scheduler and dedicated worker execution path for the existing in-process `BoardDiscoveryService`; define cadence, deployment, concurrency, health checks, and operational observability. Phase 2.5.4 provides lease/heartbeat coordination inside an invocation, but no recurring polling or dedicated worker is running today.
+- **Transactional outbox:** implement the outbox producer/dispatcher lifecycle, delivery retries, idempotent consumers, and operational observability. The table exists, but no producer/dispatcher lifecycle is operational.
 - **Availability lifecycle:** define evidence-based posting verification and closure rules. A missed posting in one poll or a source outage must not automatically be treated as closed. Distinguish observed, stale/unverified, temporarily unavailable, and confirmed closed states; preserve `closed_at` until an explicit policy authorizes a transition.
 - **Known-board boundary:** the first automated version polls a curated registry of known company boards. Discovering entirely new companies and locating their ATS boards automatically is a separate later capability.
 - **External ATS certification:** extend the single successful manual-ingestion smoke test to repeatable provider-specific board-fetch and discovery tests that account for rate limits and transient failures. Current automated tests use mocked provider responses; successful mocked tests are not broad live-provider certification.
@@ -492,11 +512,3 @@ git diff --cached --check
 - **Geographic work:** complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification; retain Admin2 import/re-parenting gates; implement deterministic location resolution with ambiguity/confidence handling and integrate remote-work mode/scope into live ATS ingestion.
 
 The roadmap is not a statement that these remaining items are already implemented.
-
-- **Phase 2.6 — Candidate-job matching and relevance ranking:** use confirmed candidate preferences/profile evidence and job attributes to explain why an opportunity is relevant. Do not merge job identities solely by `dedupe_key`.
-- **Phase 2.7 — Job alerts and notifications:** notify candidates about newly discovered and materially changed opportunities, with user-controlled preferences and deduplication.
-- **Later — Application workflow:** application preparation, tracking, resume tailoring, and human-approved submission. No autonomous application submission is implemented.
-- **Geographic work:** complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification; retain Admin2 import/re-parenting gates; implement deterministic location resolution with ambiguity/confidence handling and integrate remote-work mode/scope into live ATS ingestion.
-- **External ATS certification:** extend the single successful manual-ingestion smoke test to repeatable provider-specific live checks and, later, controlled scheduled-polling verification.
-
-The roadmap is not a statement that these items are already implemented.

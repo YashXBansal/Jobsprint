@@ -1,14 +1,14 @@
 # JobSprint System Architecture
 
-**Architecture snapshot:** 16 December 2026
+**Architecture snapshot:** 20 December 2026
 
 **Recorded database migration head:** `0007`
 
 **Imported geographic reference rows:** 230,814 (252 countries + 3,865 Admin1 subdivisions + 226,697 populated places)
 
-**Latest pushed application commit:** `895c119` (`feat(discovery): add in-process ATS board discovery`); the user confirmed a successful push from `main` to `origin/main` (`636c9d3..895c119`). The last pre-push status showed the machine-specific `frontend/next.config.mjs` edit outside the commit; a post-push working-tree check is not recorded.
+**Latest pushed application commit:** `34a3a88` (`feat(discovery): add distributed source lease lifecycle`); the user confirmed a successful push from `main` to `origin/main` (`4bebbdc..34a3a88`). The commit contains Phase 2.5.4 backend implementation and tests. At the post-push check before this documentation refresh, the only reported working-tree change was the local machine-specific `frontend/next.config.mjs` `allowedDevOrigins` edit; it remains outside the commit.
 
-**Backend verification (16 December 2026):** full backend regression passed with 720 passed, 2 skipped, 0 failed, and 3 warnings (587.18s). The focused Phase 2.5.3 regression passed with 153 passed and 2 warnings (233.38s). PostgreSQL concurrency and bounded-retry tests from the earlier ingestion work also passed. Discovery orchestration tests exercise mocked connector responses; they are not broad live-provider certification. The last evidenced live OpenAPI check for Jobs routes was 10 December 2026; Phase 2.5.1–2.5.3 did not add routes.
+**Backend verification (20 December 2026):** full backend regression passed with **823 passed, 0 failed, 18 warnings** (801.84s). The focused Phase 2.5.3–2.5.4 suite passed with **165 passed, 0 failed, 17 warnings** (373.46s), including PostgreSQL lease/fencing integration tests. PostgreSQL-gated tests were enabled against the isolated `jobsprint_test` database. Discovery connector responses are mocked in automated tests; this is not broad live-provider certification. The last evidenced live OpenAPI check for Jobs routes was 10 December 2026; Phase 2.5.1–2.5.4 did not add routes.
 
 **Frontend verification (15 December 2026):** `npm run lint`, `npm run typecheck`, and `npm run build` passed after authentication-resilience work. Browser verification covered filters, catalogue/dossier flows, responsive layouts, pagination with 25 synthetic PostgreSQL records, and session recovery after an API outage. A non-failing Next.js 16.5.1 warning notes that React 18 support is deprecated and React 19 is required before Next.js 17.
 
@@ -60,15 +60,23 @@ Job Ingestion Service + transactional persistence (Phase 2.2.3; complete)
 JobSource / Job / JobSourcePosting / posting location / remote eligibility
 ```
 
-In-process board discovery path (Phase 2.5.1–2.5.3; callable by application code, not scheduled):
+In-process board discovery and fenced execution path (Phase 2.5.1–2.5.4; explicitly invoked, not scheduled):
 
 ```text
 Active JobSource registry
         |
         v
-BoardDiscoveryService
+BoardDiscoveryService captures immutable source snapshot
         |
-        +--> create per-source DiscoveryRun record
+        v
+SourceExecutionLeaseService.acquire()
+        |
+        +--> already leased / inactive / missing: skip without a run
+        |
+        v
+Create per-source DiscoveryRun
+        |
+        +--> start SourceLeaseHeartbeat renewal thread
         |
         v
 Provider connector.fetch_postings()
@@ -78,17 +86,22 @@ RawJobPosting records
         |
         v
 JobIngestionService per-posting persistence
+        +--> validate LeaseGrant and fence each attempt/retry
         |
         v
-Job / JobSourcePosting + location / remote-eligibility data
+Stop + join heartbeat
+        |
+        +--> validate grant and finalize run + source health atomically
+        |
+        +--> terminal/cleanup failure: run-only fallback (no source-health write)
         |
         v
-Finalize DiscoveryRun + source health
+Release exact lease grant when heartbeat termination is confirmed
 ```
 
-The source registry is synchronized through a CLI, not an HTTP endpoint. The current board-discovery service is invoked in-process; Docker Compose still has no dedicated discovery worker or scheduler.
+The source registry is synchronized through a CLI, not an HTTP endpoint. The current board-discovery and lease-coordination services are invoked in-process; Docker Compose still has no dedicated discovery worker or scheduler.
 
-Docker Compose defines PostgreSQL, Redis, backend, and frontend services. Celery is present as a backend dependency, but the inspected Compose configuration does not define a dedicated Celery worker service. Phase 2.5.3 now provides on-demand in-process board discovery, but Redis/Celery presence and database lease/outbox tables do not establish recurring background discovery or an outbox dispatcher. As of this snapshot, no dedicated discovery worker/scheduler is running in Compose.
+Docker Compose defines PostgreSQL, Redis, backend, and frontend services. Celery is present as a backend dependency, but the inspected Compose configuration does not define a dedicated Celery worker service. Phases 2.5.3–2.5.4 provide on-demand board discovery with source-execution lease/heartbeat coordination, but Redis/Celery presence and database outbox tables do not establish recurring background discovery or an outbox dispatcher. As of this snapshot, no dedicated discovery worker/scheduler is running in Compose.
 
 ## 2. Current Phase 2 Numbering
 
@@ -117,6 +130,7 @@ The canonical roadmap retains Phase 2.3 and its original sub-phase breakdown. Ea
 | **2.5.1** | ATS board-fetch and ingestion primitives                                                                          | Complete                                                                      |
 | **2.5.2** | Manifest-driven source registry and synchronization CLI                                                           | Complete                                                                      |
 | **2.5.3** | In-process board discovery, per-posting persistence, and `DiscoveryRun` telemetry                                 | Complete; `895c119`                                                           |
+| **2.5.4** | Distributed source leases, grant fencing, and heartbeat lifecycle                                                 | Complete; `34a3a88`                                                           |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                      | Planned                                                                       |
 | **2.7**   | Job alerts and notifications                                                                                      | Planned                                                                       |
 | **Later** | Human-approved application automation                                                                             | Planned                                                                       |
@@ -193,7 +207,7 @@ Runtime test: backend stopped → frontend refreshed → unavailable panel shown
 - SQLAlchemy 2.0 ORM and Alembic migrations.
 - Versioned routes are mounted under `/api/v1`; the health route is registered at `/health`.
 - Database sessions use `app.core.database.SessionLocal`; request dependencies yield and close sessions.
-- The earlier live OpenAPI inspection, dated **7 December 2026** (historical), listed authentication and profile/resume routes only. Phase 2.2.4 adds `backend/app/api/v1/jobs.py` (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registers it in `backend/app/api/v1/router.py`. These three routes were confirmed in the running application's `/api/v1/openapi.json` on **10 December 2026**. Phase 2.5.1–2.5.3 add connector/CLI/service-layer capabilities only; there is no public board-discovery route. One user-run live manual-ingestion smoke test succeeded; broad provider certification and scheduled polling remain pending.
+- The earlier live OpenAPI inspection, dated **7 December 2026** (historical), listed authentication and profile/resume routes only. Phase 2.2.4 adds `backend/app/api/v1/jobs.py` (`POST /api/v1/jobs/manual`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`) and registers it in `backend/app/api/v1/router.py`. These three routes were confirmed in the running application's `/api/v1/openapi.json` on **10 December 2026**. Phase 2.5.1–2.5.4 add connector/CLI/service-layer capabilities only; there is no public board-discovery route. One user-run live manual-ingestion smoke test succeeded; broad provider certification and scheduled polling remain pending.
 
 ### Storage — `StorageService`
 
@@ -239,23 +253,27 @@ The connector methods are service-layer capabilities, not HTTP endpoints. Board-
 
 The resolver uses explicit user-submitted hostname allowlists, separate from outbound API hosts. It requires HTTPS, rejects credentials and disallowed/malformed ports, validates path/identity structure, bounds URL/query lengths, and preserves non-tracking and unknown query parameters unless provider-specific canonical rules exclude them. It is a resolver for supported ATS URLs, not a general-purpose career-page scraper or JSON-LD/OpenGraph parser.
 
-### In-process board discovery — `backend/app/services/board_discovery_service.py` (Phase 2.5.3)
+### In-process board discovery and source execution — `backend/app/services/board_discovery_service.py` (Phases 2.5.3–2.5.4)
 
-`BoardDiscoveryService` coordinates registered ATS boards without holding a database session open during network I/O:
+`BoardDiscoveryService` coordinates registered ATS boards and enforces source-execution ownership without holding a database session open during network I/O:
 
-- Reads active `JobSource` entries with a nonblank board identifier and the required provider/company configuration; URL-only/manual sources are excluded.
-- Copies primitive source configuration into an immutable snapshot, then closes the selection session before contacting an ATS.
-- Uses one batch identifier per invocation and creates/commits one `DiscoveryRun` per source before the network fetch.
-- Builds the provider connector from the source provider/API region and calls `fetch_postings()`.
-- Captures a common fetch-completion timestamp for postings in that source result and delegates each posting to the reusable `JobIngestionService` persistence path.
-- Each posting is persisted in its own transaction/session, so a malformed or failing record does not roll back successful sibling postings. Results track inserted, updated, skipped, and failed counts.
-- A source result is `completed` when fetch succeeds and no posting fails; `partial` when processing has both successful/skipped outcomes and failures; and `failed` when fetch fails or all returned postings fail.
-- Finalization records counts, timestamps, sanitized diagnostics, and source health. It rechecks the active flag and full source identity (provider, region, board identifier, company name); it does not reactivate a changed or deactivated source.
-- Successful fetch health is recorded separately from per-posting persistence outcomes. A successful empty fetch is still a successful source check; fetch failure increments source failure health.
+- Reads active `JobSource` entries with a nonblank board identifier and required provider/company configuration; URL-only/manual sources are excluded.
+- Copies primitive source configuration into an immutable snapshot, then closes the selection session before acquiring a lease or contacting an ATS.
+- Uses one batch identifier per invocation. For each source it acquires a `SourceExecutionLease` before creating/committing the `DiscoveryRun`; already-leased, inactive, and missing sources are represented as skipped outcomes without creating a run.
+- Compares the acquired grant's provider, region, board identifier, and company name against the original snapshot before any connector fetch. Identity drift prevents the fetch.
+- Starts `SourceLeaseHeartbeat`, which renews the grant on a dedicated thread. A lock-protected admission/stop gate coordinates renewal and posting admission; database work, network I/O, waits, and joins are outside the gate lock.
+- Calls the provider connector's `fetch_postings()` method and delegates each returned posting to `JobIngestionService` for normalization, classification, and transactional persistence.
+- Each posting is persisted in its own transaction/session. The discovery path passes the `LeaseGrant` into `JobIngestionService`, which validates ownership/fencing on each persistence attempt, including retry attempts. Manual ATS URL ingestion remains independent of leases.
+- Terminal outcomes (lease lost, validation failure, source deactivation, source-configuration drift, or heartbeat failure) stop further posting admissions; they are not treated as ordinary per-posting errors.
+- The heartbeat is stopped and joined before normal finalization and release. When safe, fenced finalization validates the grant and updates `DiscoveryRun` plus `JobSource` health in one transaction.
+- Terminal and finalization failures use a separate run-only fallback guarded by `DiscoveryRun.id` and `status == "running"`. That path does not load/update `JobSource` health and cannot overwrite another run. A fallback failure is surfaced explicitly.
+- If the heartbeat thread remains alive after the bounded join, the service does not claim clean shutdown and does not release the lease. It reports cleanup failure and attempts the run-only fallback.
+- Result accounting distinguishes completed/partial/failed/skipped source outcomes and reports cleanup errors separately from the primary source error. Lease tokens are not included in logs, errors, results, or execution metadata.
 - Existing `closed_at` values are preserved. The service does not infer closure from absence and does not implement missing-posting detection or automatic reopening.
-- A failed run-finalization write is surfaced as a finalization failure; the service does not invent a run ID or claim a run was persisted when run creation/finalization failed.
 
-This service is callable in-process. It is not currently invoked by a scheduler/worker, does not acquire `SourceExecutionLease`, and does not publish or dispatch `TransactionalOutbox` events. It adds no HTTP endpoint or migration.
+`SourceExecutionLeaseService` (`backend/app/services/source_execution_lease_service.py`) implements database-time lease acquisition, conditional renewal, two-savepoint grant validation, expiry/takeover fencing through monotonically increasing `fencing_version`, and source-first conditional release. The existing lease table from migration `0005` is reused; Phase 2.5.4 added no ORM model or Alembic migration.
+
+The service remains an explicitly invoked in-process capability. No recurring scheduler, dedicated discovery worker/deployment, production runtime composition root, transactional-outbox dispatcher, or public discovery HTTP endpoint is operational. Phase 2.5.4 did not add an HTTP route or migration.
 
 ### Job normalization and eligibility — `job_normalizer.py`, `entry_level_classifier.py`
 
@@ -317,7 +335,8 @@ The profile is user-scoped. Resume versions preserve original file metadata and 
 - `JobSourcePosting` — provider-specific posting identity and source data.
 - `JobSkill` — extracted skill relationship for a job.
 - `DiscoveryRun` — source/batch discovery tracking.
-- `SourceExecutionLease` and `TransactionalOutbox` — database foundations; operational worker/dispatcher behavior is not asserted.
+- `SourceExecutionLease` — existing lease table, now actively used by the Phase 2.5.4 discovery execution path for acquisition, renewal, grant validation/fencing, and conditional release.
+- `TransactionalOutbox` — database foundation only; no producer/dispatcher lifecycle or operational consumer is implemented.
 - `JobSourcePostingLocation` and `JobSourcePostingRemoteEligibility` — posting-level physical location and remote eligibility structures.
 
 ### Source and posting identity rules
@@ -345,7 +364,11 @@ The existing GeoNames importers demonstrate caller-owned transactions: the calle
 
 **Bounded identity-uniqueness retry (Phase 2.2.5):** `JobIngestionService` wraps the atomic write in a bounded retry loop (`MAX_CONCURRENCY_RETRIES = 2`, i.e. up to three attempts). Each attempt uses a new session and its own `with session.begin():` transaction. An attempt is retried only when its `IntegrityError` is recognized as a source-identity uniqueness race (`uq_job_source_provider_region_board`) or a posting-identity uniqueness race (`uq_posting_source_external_id` or `uq_posting_source_canonical_url`). Other integrity errors, other database errors, and domain errors are not retried. If a recognized race persists after the retries, `PostingIdentityConflictError` is raised.
 
-**Phase 2.5.3 discovery transaction boundaries:** source selection/configuration snapshotting is completed and its session is closed before any ATS network request. A `DiscoveryRun` row is committed before the corresponding board fetch. Each discovered posting is then written through a separate `JobIngestionService` transaction/session, isolating failures between postings. Source-run finalization occurs separately and revalidates that the source is still active and its provider, region, board identifier, and company name still match the captured configuration. The service does not use the lease or outbox tables in this milestone.
+**Phase 2.5.3 discovery transaction boundaries:** source selection/configuration snapshotting is completed and its session is closed before any ATS network request. A `DiscoveryRun` row is committed before the corresponding board fetch. Each discovered posting is then written through a separate `JobIngestionService` transaction/session, isolating failures between postings.
+
+**Phase 2.5.4 lease/fencing boundaries:** `SourceExecutionLeaseService.acquire()` serializes source ownership transitions by locking the `JobSource` row before the lease row. Renewal conditionally updates only the lease row using database time and the exact grant identity/fencing version. `validate_grant()` uses the two-savepoint protocol to retain the source-row lock in the caller's posting/finalization transaction while checking lease identity and expiry; normal validation does not retain a lease-row lock that would block heartbeat renewal. Discovery persistence validates the grant before writes on every attempt. Finalization validates first and commits the run and source-health changes together. Lease/heartbeat/validation/terminal failures use a separate guarded update of only the running `DiscoveryRun`, without touching source health. Release locks the source before conditionally clearing the exact lease grant. The heartbeat must be terminated before normal release; if it remains alive after the bounded join, release is withheld. This is service-layer coordination for an explicitly invoked in-process discovery run, not a deployed scheduler/worker runtime.
+
+Phase 2.5.4 reuses the existing `SourceExecutionLease` table and adds no migration. The `TransactionalOutbox` table remains unused by an operational dispatcher.
 
 ## 5. Geographic Entities and Identity
 
@@ -416,7 +439,9 @@ The data model separates a job-level record from source-specific posting evidenc
 - Use the database unique constraints as the final defense against concurrent duplicate writes.
 - Retry a recognized source- or posting-identity uniqueness race a bounded number of times (Section 4); if it persists, fail with `PostingIdentityConflictError`.
 - Preserve first-seen time and refresh last-seen/verification time on a repeated observation.
-- For board discovery, use the registered `JobSource` identity rather than creating or reactivating sources from connector payloads; validate the source's complete identity before final health updates.
+- For board discovery, use the registered `JobSource` identity rather than creating or reactivating sources from connector payloads; validate the source's complete identity against the immutable snapshot and acquired lease grant before fetch and finalization.
+- Fence each discovery posting-persistence attempt and source-health mutation with the exact `LeaseGrant` (worker, secret token, and monotonically increasing fencing version); never expose the token in diagnostics.
+- Do not update source health after terminal lease/heartbeat/validation failures or when heartbeat shutdown cannot be confirmed; use the guarded run-only fallback instead.
 - Persist each discovered posting independently, and preserve an existing `closed_at` timestamp. Discovery in this milestone does not determine whether a posting missing from the latest board response is closed.
 - Keep normalized snapshots and raw provider payloads separate.
 - Do not merge distinct `Job` rows solely because their `dedupe_key` matches. Cross-source matching is a later, separately specified feature.
@@ -483,21 +508,23 @@ Phase 2.2.5 verification (historical checkpoint, 11 December 2026):
 
 After that checkpoint, one user-run live manual-ingestion smoke test against a supported ATS posting succeeded, including duplicate/idempotent handling. This is one controlled observation, not broad provider-wide certification; rate limits, recurring polling, and provider-wide reliability remain unverified.
 
-### Latest verification — 16 December 2026
+### Latest verification — 20 December 2026
 
-| Check                                                                                                                                                 | Result                                                                                   |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `docker compose exec backend pytest -q`                                                                                                               | **720 passed, 2 skipped, 0 failed, 3 warnings** (587.18s)                                |
-| Focused Phase 2.5.3 suite (`test_board_discovery_service.py`, `test_job_ingestion_service.py`, `test_source_registry.py`, `test_cli_sync_sources.py`) | **153 passed, 0 failed, 2 warnings** (233.38s)                                           |
-| `npm run lint`                                                                                                                                        | Passed on 15 December 2026; not rerun for the backend-only Phase 2.5.3 commit            |
-| `npm run typecheck`                                                                                                                                   | Passed on 15 December 2026; not rerun for the backend-only Phase 2.5.3 commit            |
-| `npm run build`                                                                                                                                       | Passed on 15 December 2026; not rerun for the backend-only Phase 2.5.3 commit            |
-| Authentication outage/recovery browser check                                                                                                          | Passed on 15 December 2026; token preserved during outage and Retry restored the session |
-| Catalogue pagination / filters / dossier / responsive checks                                                                                          | Browser-verified on 15 December 2026 as recorded under Phase 2.4.4                       |
-| Migration head                                                                                                                                        | Recorded as `0007`; Phase 2.5.1–2.5.3 added no migration                                 |
-| Live Jobs OpenAPI                                                                                                                                     | Last evidenced on 10 December 2026; Phase 2.5.1–2.5.3 added no HTTP route                |
+| Check                                                                                                                                 | Result                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Full backend suite with `JOBSPRINT_TEST_DATABASE_URL` set to isolated `jobsprint_test`                                                | **823 passed, 0 failed, 18 warnings** (801.84s); process exit code `0`                   |
+| Focused Phase 2.5.3–2.5.4 suite (lease service, ingestion, board discovery, heartbeat, lifecycle, and PostgreSQL integration modules) | **165 passed, 0 failed, 17 warnings** (373.46s); process exit code `0`                   |
+| PostgreSQL expired-lease takeover/stale-owner fencing regression                                                                      | **1 passed** (1.36s); stale-owner fencing check passed                                   |
+| `npm run lint`                                                                                                                        | Passed on 15 December 2026; not rerun for the backend-only Phase 2.5.4 commit            |
+| `npm run typecheck`                                                                                                                   | Passed on 15 December 2026; not rerun for the backend-only Phase 2.5.4 commit            |
+| `npm run build`                                                                                                                       | Passed on 15 December 2026; not rerun for the backend-only Phase 2.5.4 commit            |
+| Authentication outage/recovery browser check                                                                                          | Passed on 15 December 2026; token preserved during outage and Retry restored the session |
+| Catalogue pagination / filters / dossier / responsive checks                                                                          | Browser-verified on 15 December 2026 as recorded under Phase 2.4.4                       |
+| Migration head                                                                                                                        | Recorded as `0007`; Phase 2.5.4 reused the existing lease table and added no migration   |
+| Live Jobs OpenAPI                                                                                                                     | Last evidenced on 10 December 2026; Phase 2.5.1–2.5.4 added no HTTP route                |
+| Backend milestone commit                                                                                                              | `34a3a88` pushed to `origin/main`                                                        |
 
-The backend warnings did not fail the tests. The earlier Next.js 16.5.1 / React 18 deprecation warning remains non-failing frontend technical debt.
+Warnings did not fail the backend tests. They include pytest-asyncio configuration, Starlette/Passlib deprecations, an invalid escape-sequence warning in the GeoNames manifest module, and unregistered `pg` markers. The earlier Next.js 16.5.1 / React 18 deprecation warning remains non-failing frontend technical debt.
 
 ## 10. Current Implementation Checkpoints
 
@@ -510,21 +537,21 @@ The backend warnings did not fail the tests. The earlier Next.js 16.5.1 / React 
 | `d205f6a` | `feat(frontend): add job dossier detail page`                     | Pushed; Phase 2.4.3                            |
 | `19fd2a2` | `fix(auth): preserve sessions during API outages`                 | Pushed; authentication resilience              |
 | `895c119` | `feat(discovery): add in-process ATS board discovery`             | Pushed; Phase 2.5.3                            |
+| `34a3a88` | `feat(discovery): add distributed source lease lifecycle`         | Pushed; Phase 2.5.4                            |
 
-The user-confirmed push output advanced `main` on `origin` from `636c9d3` to `895c119`. Before the push, the only reported working-tree modification was the machine-specific `frontend/next.config.mjs` `allowedDevOrigins` edit; it was not staged or included in `895c119`. A post-push `git status` was not recorded.
+The user-confirmed push output advanced `main` on `origin` from `4bebbdc` to `34a3a88`. The post-push `git status --short` showed only the machine-specific `frontend/next.config.mjs` `allowedDevOrigins` edit; it was not staged or included in `34a3a88`.
 
 ## 11. Next Architectural Steps
 
-1. **Phase 2.5 — Scheduled runtime:** connect the completed in-process `BoardDiscoveryService` to a scheduler and dedicated worker; define cadence, concurrency, deployment, and operational observability. No recurring poller is running today.
-2. **Phase 2.5 — Execution coordination:** implement `SourceExecutionLease` acquisition, renewal, expiry, and recovery so concurrent workers cannot unintentionally overlap source runs. The table exists, but Phase 2.5.3 does not use it.
-3. **Phase 2.5 — Transactional outbox:** implement the outbox write/dispatch/delivery lifecycle, retry policy, idempotent consumers, and failure recovery. The table exists, but no dispatcher is operational.
-4. **Phase 2.5 — Posting availability lifecycle:** specify multi-observation and provider-health rules before setting `closed_at`. A single missing result or source outage must not close a posting. Distinguish confirmed closed, temporarily unavailable, stale/unverified, and currently observed states. `closed_at IS NULL` is not a verified-open status.
-5. **Phase 2.5 — Live provider verification:** repeat board-fetch and end-to-end discovery checks against each provider under controlled conditions, including rate limits, transient failures, empty-board responses, and partial posting failures. Current discovery tests use mocked responses and do not constitute broad live-provider certification.
-6. **Phase 2.5 — First-discovery scope:** initially poll a curated registry of known company boards. Discovering entirely new companies and locating their ATS boards automatically is a separate later capability.
-7. **Geographic completion:** import GeoNames alternate names with provenance; validate an authoritative ISO 3166-2 crosswalk; keep Admin2 import and automatic city re-parenting disabled until hierarchy/identity gates are approved; implement deterministic posting-location resolution and ambiguity/confidence handling; integrate remote mode and geographic scope into live ATS ingestion.
-8. **Phase 2.6:** candidate-job matching and explainable relevance ranking, after reliable automated ingestion is established.
-9. **Phase 2.7:** job alerts and notifications with user-controlled preferences, deduplication, and delivery lifecycle.
-10. **Later:** resume tailoring, application tracking, and human-approved application automation. No automatic application submission is implemented.
+1. **Phase 2.5 — Scheduled runtime:** connect the completed and lease-coordinated in-process `BoardDiscoveryService` to a scheduler and dedicated worker; define cadence, concurrency, deployment, process supervision, and operational observability. No recurring poller or dedicated worker is running today.
+2. **Phase 2.5 — Transactional outbox:** implement the outbox producer/dispatcher/delivery lifecycle, retry policy, idempotent consumers, and failure recovery. The table exists, but no dispatcher is operational.
+3. **Phase 2.5 — Posting availability lifecycle:** specify multi-observation and provider-health rules before setting `closed_at`. A single missing result or source outage must not close a posting. Distinguish confirmed closed, temporarily unavailable, stale/unverified, and currently observed states. `closed_at IS NULL` is not a verified-open status.
+4. **Phase 2.5 — Live provider verification:** repeat board-fetch and end-to-end discovery checks against each provider under controlled conditions, including rate limits, transient failures, empty-board responses, and partial posting failures. Current automated discovery tests use mocked connector responses and do not constitute broad live-provider certification.
+5. **Phase 2.5 — First-discovery scope:** initially poll a curated registry of known company boards. Discovering entirely new companies and locating their ATS boards automatically is a separate later capability.
+6. **Geographic completion:** import GeoNames alternate names with provenance; validate an authoritative ISO 3166-2 crosswalk; keep Admin2 import and automatic city re-parenting disabled until hierarchy/identity gates are approved; implement deterministic posting-location resolution and ambiguity/confidence handling; integrate remote mode and geographic scope into live ATS ingestion.
+7. **Phase 2.6:** candidate-job matching and explainable relevance ranking, after reliable automated ingestion is established.
+8. **Phase 2.7:** job alerts and notifications with user-controlled preferences, deduplication, and delivery lifecycle.
+9. **Later:** resume tailoring, application tracking, and human-approved application automation. No automatic application submission is implemented.
 
 ## 12. GeoNames Attribution
 
