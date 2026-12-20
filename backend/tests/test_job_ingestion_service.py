@@ -7,7 +7,7 @@ import hashlib
 import math
 from typing import Any, Optional
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -18,6 +18,7 @@ from app.models.job import (
     JobSourcePosting,
     JobSourcePostingLocation,
     JobSourcePostingRemoteEligibility,
+    SourceExecutionLease,
 )
 from app.schemas.job import JobIngestRequest, JobIngestResponse
 from app.services.connectors.base import ConnectorError, ConnectorSourceConfig, RawJobPosting
@@ -26,9 +27,13 @@ from app.services.job_ingestion_service import (
     CONTENT_HASH_VERSION,
     IngestionPersistenceError,
     JobIngestionService,
+    LeaseServiceNotConfiguredError,
     MissingCompanyNameError,
     PostingIdentityConflictError,
     PostingNormalizationError,
+    PersistenceDisposition,
+    SourceConfigurationChangedError,
+    SourceInactiveError,
     _PreparedIngestion,
     _build_normalized_snapshot,
     _compute_content_hash,
@@ -37,6 +42,11 @@ from app.services.job_ingestion_service import (
 from app.services.entry_level_classifier import EntryLevelClassifier
 from app.services.job_normalizer import JobNormalizer
 from app.services.job_url_resolver import ResolvedJobUrl
+from app.services.source_execution_lease_service import (
+    LeaseGrant,
+    SourceExecutionLeaseService,
+    SourceLeaseLostError,
+)
 
 
 @dataclass
@@ -244,6 +254,76 @@ def _seed_job(
     db_session.add(job)
     db_session.flush()
     return job
+
+
+
+def _make_lease_service(db_session: Session) -> SourceExecutionLeaseService:
+    """Create a lease service against the same test database."""
+    return SourceExecutionLeaseService(
+        _fresh_session_factory(db_session),
+        worker_id="ingestion-test-worker",
+        lease_ttl_seconds=300,
+        renewal_statement_timeout_ms=5000,
+        renewal_lock_timeout_ms=2000,
+    )
+
+
+def _seed_discovery_source(
+    db_session: Session,
+    *,
+    provider: str = "greenhouse",
+    api_region: str = "global",
+    board_identifier: str = "acme",
+    company_name: str = "Acme Corp",
+    is_active: bool = True,
+) -> JobSource:
+    source = JobSource(
+        ats_provider=provider,
+        api_region=api_region,
+        board_identifier=board_identifier,
+        company_name=company_name,
+        is_active=is_active,
+        failure_count=0,
+    )
+    db_session.add(source)
+    db_session.flush()
+    return source
+
+
+def _posting(
+    *,
+    external_job_id: str,
+    source_url: str,
+    title: str = "Backend Engineer",
+) -> RawJobPosting:
+    """Build a valid provider-neutral raw posting for discovery persistence tests."""
+    return RawJobPosting(
+        external_job_id=external_job_id,
+        title=title,
+        source_url=source_url,
+        apply_url=None,
+        location_raw="Delhi, India",
+        description_html=None,
+        description_text="Build and maintain backend services.",
+        published_at=None,
+        employment_type_raw="full_time",
+        workplace_type_raw="remote",
+        requisition_id=None,
+        salary_min=None,
+        salary_max=None,
+        salary_currency=None,
+        salary_period=None,
+        is_prospect=False,
+        raw_payload={"id": external_job_id, "title": title},
+    )
+
+
+def _assert_no_persisted_discovery_records(db_session: Session) -> None:
+    db_session.expire_all()
+    assert db_session.execute(select(Job)).scalars().all() == []
+    assert db_session.execute(select(JobSourcePosting)).scalars().all() == []
+    assert db_session.execute(select(JobSourcePostingLocation)).scalars().all() == []
+    assert db_session.execute(select(JobSourcePostingRemoteEligibility)).scalars().all() == []
 
 
 def test_ingest_greenhouse_success_and_metadata_config(db_session):
@@ -2219,3 +2299,445 @@ def test_apply_normalized_to_job_directly_with_prepared_ingestion(db_session):
     service._apply_normalized_to_job(job, prepared)
     assert job.description_html == "<p>Known good HTML</p>"
     assert job.description_text == "Known good HTML"
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.5.4 — Stage 3 discovery-persistence lease fencing
+# ---------------------------------------------------------------------------
+
+
+def _discovery_config(
+    *,
+    ats_provider: str = "greenhouse",
+    api_region: str = "global",
+    board_identifier: str = "acme",
+    company_name: str = "Acme Corp",
+) -> ConnectorSourceConfig:
+    return ConnectorSourceConfig(
+        ats_provider=ats_provider,
+        api_region=api_region,
+        board_identifier=board_identifier,
+        company_name=company_name,
+    )
+
+
+def _discovery_ingestion(
+    db_session: Session,
+    lease_service: Optional[SourceExecutionLeaseService] = None,
+    *,
+    session_factory=None,
+) -> JobIngestionService:
+    return JobIngestionService(
+        session_factory=session_factory or _fresh_session_factory(db_session),
+        connector_factory=lambda _provider, _region: _FakeConnector(),
+        normalizer=JobNormalizer(),
+        classifier=EntryLevelClassifier(),
+        lease_service=lease_service,
+    )
+
+
+def test_discovery_persistence_requires_configured_lease_service(db_session):
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+
+    ingestion = _discovery_ingestion(db_session, lease_service=None)
+    with pytest.raises(LeaseServiceNotConfiguredError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id="no-service-1",
+                source_url="https://boards.greenhouse.io/acme/jobs/no-service-1",
+            ),
+            _discovery_config(),
+            source_id=source.id,
+            lease_grant=grant,
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+def test_discovery_persistence_requires_lease_grant(db_session):
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    ingestion = _discovery_ingestion(db_session, lease_service)
+
+    with pytest.raises(LeaseServiceNotConfiguredError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id="no-grant-1",
+                source_url="https://boards.greenhouse.io/acme/jobs/no-grant-1",
+            ),
+            _discovery_config(),
+            source_id=source.id,
+            lease_grant=None,  # type: ignore[arg-type]
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+def test_manual_ingest_works_without_lease_service(db_session):
+    """The manual URL-ingestion path must not acquire or require a lease."""
+    raw = _posting(
+        external_job_id="manual-lease-free-1",
+        source_url="https://boards.greenhouse.io/acme/jobs/manual-lease-free-1",
+    )
+    connector = _FakeConnector(
+        posting=raw,
+        board_metadata={"name": "Acme Corp", "raw_payload": {}},
+    )
+    resolved = _resolved_url(
+        provider="greenhouse",
+        board_token="acme",
+        api_region="global",
+        external_job_id="manual-lease-free-1",
+        url_path_identifier="manual-lease-free-1",
+        canonical_posting_url="https://boards.greenhouse.io/acme/jobs/manual-lease-free-1",
+    )
+    service = JobIngestionService(
+        _fresh_session_factory(db_session),
+        url_resolver=lambda _url: resolved,
+        connector_factory=lambda _provider, _region: connector,
+        normalizer=_FakeNormalizer(),
+        classifier=_FakeClassifier(),
+    )
+
+    response = service.ingest(
+        JobIngestRequest(url="https://boards.greenhouse.io/acme/jobs/manual-lease-free-1")
+    )
+    assert response.created is True
+    assert response.job.title == "Backend Engineer"
+
+
+def test_inactive_source_raises_source_inactive_error(db_session):
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+
+    source.is_active = False
+    db_session.commit()
+
+    ingestion = _discovery_ingestion(db_session, lease_service)
+    with pytest.raises(SourceInactiveError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id="inactive-1",
+                source_url="https://boards.greenhouse.io/acme/jobs/inactive-1",
+            ),
+            _discovery_config(),
+            source_id=source.id,
+            lease_grant=grant,
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+def test_valid_grant_permits_discovery_persistence(db_session):
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+
+    ingestion = _discovery_ingestion(db_session, lease_service)
+    result = ingestion.persist_discovered_posting(
+        _posting(
+            external_job_id="valid-grant-1",
+            source_url="https://boards.greenhouse.io/acme/jobs/valid-grant-1",
+        ),
+        _discovery_config(),
+        source_id=source.id,
+        lease_grant=grant,
+    )
+    assert result.disposition is PersistenceDisposition.INSERTED
+    db_session.expire_all()
+    assert db_session.execute(select(Job)).scalars().all()
+    assert db_session.execute(select(JobSourcePosting)).scalars().all()
+
+
+def test_grant_for_source_a_cannot_authorize_source_b(db_session):
+    source_a = _seed_discovery_source(db_session, board_identifier="board-a")
+    source_b = _seed_discovery_source(db_session, board_identifier="board-b")
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant_a = lease_service.acquire(source_a.id).grant
+    assert grant_a is not None
+
+    ingestion = _discovery_ingestion(db_session, lease_service)
+    with pytest.raises(SourceLeaseLostError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id="source-b-1",
+                source_url="https://boards.greenhouse.io/board-b/jobs/source-b-1",
+            ),
+            _discovery_config(board_identifier="board-b"),
+            source_id=source_b.id,
+            lease_grant=grant_a,
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+@pytest.mark.parametrize("violation", ["invalid_token", "fencing_mismatch", "expired"])
+def test_invalid_token_fencing_or_expiry_raises_lease_lost(db_session, violation):
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+
+    if violation == "invalid_token":
+        bad_grant = LeaseGrant(
+            source_id=grant.source_id,
+            worker_id=grant.worker_id,
+            lease_token="invalid-token",
+            fencing_version=grant.fencing_version,
+            lease_expires_at=grant.lease_expires_at,
+            ats_provider=grant.ats_provider,
+            api_region=grant.api_region,
+            board_identifier=grant.board_identifier,
+            company_name=grant.company_name,
+        )
+    elif violation == "fencing_mismatch":
+        bad_grant = LeaseGrant(
+            source_id=grant.source_id,
+            worker_id=grant.worker_id,
+            lease_token=grant.lease_token,
+            fencing_version=grant.fencing_version + 1,
+            lease_expires_at=grant.lease_expires_at,
+            ats_provider=grant.ats_provider,
+            api_region=grant.api_region,
+            board_identifier=grant.board_identifier,
+            company_name=grant.company_name,
+        )
+    else:
+        db_session.execute(
+            update(SourceExecutionLease)
+            .where(SourceExecutionLease.source_id == source.id)
+            .values(lease_expires_at=text("datetime('now', '-1 hour')"))
+        )
+        db_session.commit()
+        bad_grant = grant
+
+    ingestion = _discovery_ingestion(db_session, lease_service)
+    with pytest.raises(SourceLeaseLostError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id=f"lease-{violation}-1",
+                source_url=f"https://boards.greenhouse.io/acme/jobs/lease-{violation}-1",
+            ),
+            _discovery_config(),
+            source_id=source.id,
+            lease_grant=bad_grant,
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+def test_rejected_attempts_leave_no_partial_records(db_session):
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+    source.is_active = False
+    db_session.commit()
+
+    ingestion = _discovery_ingestion(db_session, lease_service)
+    with pytest.raises(SourceInactiveError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id="no-partial-1",
+                source_url="https://boards.greenhouse.io/acme/jobs/no-partial-1",
+            ),
+            _discovery_config(),
+            source_id=source.id,
+            lease_grant=grant,
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+@pytest.mark.parametrize(
+    ("dimension", "changed_value"),
+    [
+        ("ats_provider", "lever"),
+        ("api_region", "eu"),
+        ("board_identifier", "changed-board"),
+        ("company_name", "Changed Corp"),
+    ],
+)
+def test_single_identity_dimension_drift_rejected(db_session, dimension, changed_value):
+    """Each immutable grant identity dimension is checked independently.
+
+    The prepared config deliberately matches the changed DB row, so only the
+    comparison against the original lease-grant snapshot can reject drift.
+    """
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+
+    setattr(source, dimension, changed_value)
+    db_session.commit()
+
+    current_config = _discovery_config(
+        ats_provider=source.ats_provider,
+        api_region=source.api_region,
+        board_identifier=source.board_identifier,
+        company_name=source.company_name,
+    )
+    ingestion = _discovery_ingestion(db_session, lease_service)
+    with pytest.raises(SourceConfigurationChangedError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id=f"drift-{dimension}-1",
+                source_url=f"https://boards.greenhouse.io/{source.board_identifier}/jobs/drift-{dimension}-1",
+            ),
+            current_config,
+            source_id=source.id,
+            lease_grant=grant,
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+@pytest.mark.parametrize(
+    ("dimension", "changed_value"),
+    [
+        ("ats_provider", "lever"),
+        ("api_region", "eu"),
+        ("board_identifier", "different-board"),
+        ("company_name", "Different Corp"),
+    ],
+)
+def test_prepared_config_mismatch_on_each_identity_dimension_rejected(
+    db_session, dimension, changed_value
+):
+    """A valid grant cannot authorize a prepared config that differs from DB."""
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+
+    config_values = {
+        "ats_provider": source.ats_provider,
+        "api_region": source.api_region,
+        "board_identifier": source.board_identifier,
+        "company_name": source.company_name,
+    }
+    config_values[dimension] = changed_value
+    mismatched_config = _discovery_config(**config_values)
+
+    ingestion = _discovery_ingestion(db_session, lease_service)
+    with pytest.raises(SourceConfigurationChangedError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id=f"config-drift-{dimension}-1",
+                source_url="https://boards.greenhouse.io/acme/jobs/config-drift-1",
+            ),
+            mismatched_config,
+            source_id=source.id,
+            lease_grant=grant,
+        )
+    _assert_no_persisted_discovery_records(db_session)
+
+
+def test_every_retry_revalidates_grant(db_session, monkeypatch):
+    """A retry after a uniqueness race must validate the original grant again."""
+    from sqlalchemy.exc import IntegrityError
+
+    source = _seed_discovery_source(db_session)
+    db_session.commit()
+    lease_service = _make_lease_service(db_session)
+    grant = lease_service.acquire(source.id).grant
+    assert grant is not None
+
+    session_creations = {"n": 0}
+    race_injections = {"n": 0}
+    invalidated = {"done": False}
+    validate_calls: list[int] = []
+    original_validate = lease_service.validate_grant
+
+    def recording_validate(session, candidate_grant):
+        validate_calls.append(candidate_grant.fencing_version)
+        return original_validate(session, candidate_grant)
+
+    monkeypatch.setattr(lease_service, "validate_grant", recording_validate)
+
+    class _RetryRaceSession(Session):
+        def flush(self, objects=None):
+            for obj in list(self.new):
+                if isinstance(obj, JobSourcePosting):
+                    race_injections["n"] += 1
+                    if race_injections["n"] == 1:
+                        raise IntegrityError(
+                            "INSERT INTO job_source_postings ...",
+                            params=None,
+                            orig=Exception(
+                                "UNIQUE constraint failed: job_source_postings.source_id, "
+                                "job_source_postings.external_job_id"
+                            ),
+                        )
+            return super().flush(objects)
+
+    race_session_factory = sessionmaker(
+        bind=db_session.get_bind(),
+        class_=_RetryRaceSession,
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+        future=True,
+    )
+
+    def invalidate_lease_after_outer_rollback():
+        if invalidated["done"]:
+            return
+        invalidated["done"] = True
+        other = _fresh_session_factory(db_session)()
+        try:
+            with other.begin():
+                other.execute(
+                    update(SourceExecutionLease)
+                    .where(SourceExecutionLease.source_id == source.id)
+                    .values(
+                        lease_token="stolen-by-other-worker",
+                        fencing_version=grant.fencing_version + 1,
+                    )
+                )
+        finally:
+            other.close()
+
+    def counting_session_factory():
+        session_creations["n"] += 1
+        session = race_session_factory()
+
+        @event.listens_for(session, "after_rollback")
+        def after_rollback(_session):
+            # Nested savepoint rollbacks happen before the injected posting
+            # race; only the outer rollback after that race may steal the lease.
+            if race_injections["n"] == 1:
+                invalidate_lease_after_outer_rollback()
+
+        return session
+
+    ingestion = _discovery_ingestion(
+        db_session,
+        lease_service,
+        session_factory=counting_session_factory,
+    )
+    with pytest.raises(SourceLeaseLostError):
+        ingestion.persist_discovered_posting(
+            _posting(
+                external_job_id="retry-fence-1",
+                source_url="https://boards.greenhouse.io/acme/jobs/retry-fence-1",
+            ),
+            _discovery_config(),
+            source_id=source.id,
+            lease_grant=grant,
+        )
+
+    assert session_creations["n"] == 2
+    assert race_injections["n"] == 1
+    assert validate_calls == [grant.fencing_version, grant.fencing_version]
+    assert invalidated["done"] is True
+    _assert_no_persisted_discovery_records(db_session)

@@ -20,6 +20,7 @@ from app.models.job import (
     JobSourcePosting,
     JobSourcePostingLocation,
     JobSourcePostingRemoteEligibility,
+    SourceExecutionLease,
 )
 from app.services.board_discovery_service import (
     BoardDiscoveryService,
@@ -37,8 +38,12 @@ from app.services.entry_level_classifier import EntryLevelClassifier
 from app.services.job_ingestion_service import (
     JobIngestionService,
     PersistenceDisposition,
+    SourceConfigurationChangedError,
 )
 from app.services.job_normalizer import JobNormalizer
+from app.services.source_execution_lease_service import (
+    SourceExecutionLeaseService,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -202,16 +207,23 @@ def _service(
             return connectors_by_provider[provider]
         raise ConnectorValidationError(f"No fake connector for {provider!r}")
 
+    lease_service = SourceExecutionLeaseService(
+        session_factory=session_factory,
+        lease_ttl_seconds=300,
+    )
     ingestion = JobIngestionService(
         session_factory=session_factory,
         connector_factory=connector_factory,
         normalizer=JobNormalizer(),
         classifier=EntryLevelClassifier(),
+        lease_service=lease_service,
     )
     return BoardDiscoveryService(
         session_factory=session_factory,
         ingestion_service=ingestion,
+        lease_service=lease_service,
         clock=clock or _FixedClock(datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)),
+        heartbeat_interval_seconds=100.0,  # SQLite tests do not run renewal threads.
     )
 
 
@@ -644,11 +656,16 @@ def test_run_creation_failure_returns_run_id_none(db_session, session_factory):
     def failing_connector_factory(provider: str, api_region: str):
         return _FakeConnector(postings=[])
 
+    lease_service = SourceExecutionLeaseService(
+        session_factory=session_factory,
+        lease_ttl_seconds=300,
+    )
     ingestion = JobIngestionService(
         session_factory=session_factory,
         connector_factory=failing_connector_factory,
         normalizer=JobNormalizer(),
         classifier=EntryLevelClassifier(),
+        lease_service=lease_service,
     )
 
     class _FailCreateService(BoardDiscoveryService):
@@ -658,7 +675,9 @@ def test_run_creation_failure_returns_run_id_none(db_session, session_factory):
     svc = _FailCreateService(
         session_factory=session_factory,
         ingestion_service=ingestion,
+        lease_service=lease_service,
         clock=_FixedClock(datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)),
+        heartbeat_interval_seconds=100.0,
     )
     summary = svc.discover_active_sources()
     result = summary.results[0]
@@ -667,16 +686,30 @@ def test_run_creation_failure_returns_run_id_none(db_session, session_factory):
     assert result.error == "RunCreationFailed"
     assert summary.sources_failed == 1
     assert summary.sources_succeeded == 0
+    db_session.expire_all()
+    lease = db_session.get(SourceExecutionLease, result.source_id)
+    assert lease is not None
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert lease.lease_expires_at is None
+    assert lease.heartbeat_at is None
 
 
 def test_company_name_mismatch_rejected(db_session, session_factory):
     source = _seed_source(db_session, board_identifier="acme", company_name="Registered Corp")
     db_session.commit()
+    lease_service = SourceExecutionLeaseService(
+        session_factory=session_factory,
+        lease_ttl_seconds=300,
+    )
+    acquisition = lease_service.acquire(source.id)
+    assert acquisition.status == "acquired"
     ingestion = JobIngestionService(
         session_factory=session_factory,
         connector_factory=lambda p, r: _FakeConnector(postings=[]),
         normalizer=JobNormalizer(),
         classifier=EntryLevelClassifier(),
+        lease_service=lease_service,
     )
     posting = _posting(external_job_id="cn-1", source_url="https://boards.greenhouse.io/acme/jobs/cn-1")
     mismatched_config = ConnectorSourceConfig(
@@ -685,11 +718,12 @@ def test_company_name_mismatch_rejected(db_session, session_factory):
         board_identifier="acme",
         api_region="global",
     )
-    with pytest.raises(Exception):
+    with pytest.raises(SourceConfigurationChangedError):
         ingestion.persist_discovered_posting(
             posting,
             mismatched_config,
             source_id=source.id,
+            lease_grant=acquisition.grant,
         )
 
 
@@ -700,11 +734,18 @@ def test_company_name_mismatch_rejected(db_session, session_factory):
 def test_all_four_source_identity_fields_validated(db_session, session_factory, mismatch_field):
     source = _seed_source(db_session, board_identifier="acme", company_name="Registered Corp")
     db_session.commit()
+    lease_service = SourceExecutionLeaseService(
+        session_factory=session_factory,
+        lease_ttl_seconds=300,
+    )
+    acquisition = lease_service.acquire(source.id)
+    assert acquisition.status == "acquired"
     ingestion = JobIngestionService(
         session_factory=session_factory,
         connector_factory=lambda p, r: _FakeConnector(postings=[]),
         normalizer=JobNormalizer(),
         classifier=EntryLevelClassifier(),
+        lease_service=lease_service,
     )
     posting = _posting(external_job_id="mismatch-1", source_url="https://boards.greenhouse.io/acme/jobs/mismatch-1")
     config_kwargs = dict(
@@ -722,8 +763,13 @@ def test_all_four_source_identity_fields_validated(db_session, session_factory, 
     elif mismatch_field == "company_name":
         config_kwargs["company_name"] = "Different Corp"
     cfg = ConnectorSourceConfig(**config_kwargs)
-    with pytest.raises(Exception):
-        ingestion.persist_discovered_posting(posting, cfg, source_id=source.id)
+    with pytest.raises(SourceConfigurationChangedError):
+        ingestion.persist_discovered_posting(
+            posting,
+            cfg,
+            source_id=source.id,
+            lease_grant=acquisition.grant,
+        )
 
 
 def test_one_common_fetch_completion_timestamp_used_for_all_postings(db_session, session_factory):
@@ -885,15 +931,21 @@ def test_finalization_failure_returns_failed_and_does_not_count_success(db_sessi
     def connector_factory(provider: str, api_region: str) -> BaseConnector:
         return _FakeConnector(postings=[])
 
+    lease_service = SourceExecutionLeaseService(
+        session_factory=session_factory,
+        lease_ttl_seconds=300,
+    )
     ingestion = JobIngestionService(
         session_factory=session_factory,
         connector_factory=connector_factory,
         normalizer=JobNormalizer(),
         classifier=EntryLevelClassifier(),
+        lease_service=lease_service,
     )
     svc = BoardDiscoveryService(
         session_factory=failing_factory,
         ingestion_service=ingestion,
+        lease_service=lease_service,
         clock=_FixedClock(datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)),
     )
     summary = svc.discover_active_sources()
@@ -911,12 +963,18 @@ def test_finalization_failure_returns_failed_and_does_not_count_success(db_sessi
     assert result.run_id is not None
     assert finalization_lookup_attempts["count"] >= 1
 
-    # The failed finalization transaction must not have falsely marked the
-    # persisted DiscoveryRun as finalized. It remains "running".
+    # The normal finalization transaction failed, but the separate run-only
+    # fallback durably marks this run failed without updating source health.
     db_session.expire_all()
     persisted_run = db_session.execute(select(DiscoveryRun)).scalar_one()
-    assert persisted_run.status == "running"
-    assert persisted_run.finished_at is None
+    assert persisted_run.status == "failed"
+    assert persisted_run.finished_at is not None
+    assert persisted_run.error_message == "FinalizationFailed"
+    assert persisted_run.execution_metadata["finalization_failed"] is True
+    refreshed = db_session.get(JobSource, source.id)
+    assert refreshed.last_checked_at is None
+    assert refreshed.last_success_at is None
+    assert refreshed.failure_count == 0
 
 
 def test_discovery_run_exists_before_connector_fetch_begins(db_session, session_factory):
@@ -1040,3 +1098,4 @@ def test_source_configuration_change_during_fetch_fails_finalization(
     run = db_session.execute(select(DiscoveryRun)).scalar_one()
     assert run.status == "failed"
     assert run.error_message == "SourceConfigurationChanged"
+    assert run.execution_metadata["source_configuration_changed"] is True

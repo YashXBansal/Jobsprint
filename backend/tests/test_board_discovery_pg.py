@@ -1,0 +1,328 @@
+"""Phase 2.5.4 - PostgreSQL-gated board discovery fencing tests."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import threading
+import time
+
+import pytest
+from sqlalchemy import select, text, update
+
+from app.models.job import DiscoveryRun, JobSource, SourceExecutionLease
+from app.services.board_discovery_service import BoardDiscoveryService
+from app.services.connectors.base import BaseConnector
+from app.services.entry_level_classifier import EntryLevelClassifier
+from app.services.job_ingestion_service import JobIngestionService
+from app.services.job_normalizer import JobNormalizer
+from app.services.source_execution_lease_service import (
+    AcquireLeaseOutcome,
+    SourceExecutionLeaseService,
+    SourceLeaseLostError,
+    SourceLeaseValidationError,
+)
+
+
+class _EmptyConnector(BaseConnector):
+    def __init__(self):
+        super().__init__(sleep_func=lambda _s: None)
+
+    def fetch_postings(self, config):
+        return []
+
+
+def _seed_source(factory, *, board="acme") -> JobSource:
+    session = factory()
+    try:
+        with session.begin():
+            source = JobSource(
+                ats_provider="greenhouse",
+                api_region="global",
+                board_identifier=board,
+                company_name="Acme Corp",
+                is_active=True,
+                failure_count=0,
+            )
+            session.add(source)
+            session.flush()
+            return source
+    finally:
+        session.close()
+
+
+def _pg_service(factory, worker_id="pg-worker-1", lock_timeout_ms=2000):
+    return SourceExecutionLeaseService(
+        factory,
+        worker_id=worker_id,
+        lease_ttl_seconds=300,
+        renewal_statement_timeout_ms=5000,
+        renewal_lock_timeout_ms=lock_timeout_ms,
+    )
+
+
+def _expire_lease(factory, source_id):
+    session = factory()
+    try:
+        with session.begin():
+            session.execute(
+                update(SourceExecutionLease)
+                .where(SourceExecutionLease.source_id == source_id)
+                .values(lease_expires_at=text("clock_timestamp() - interval '1 hour'"))
+            )
+    finally:
+        session.close()
+
+
+@pytest.mark.pg
+def test_pg_renewal_extends_expiry_and_release_retains_fencing(
+    pg_test_session_factory
+):
+    source = _seed_source(pg_test_session_factory)
+    svc = _pg_service(pg_test_session_factory)
+    acquired = svc.acquire(source.id)
+    assert acquired.status == "acquired"
+    grant = acquired.grant
+    assert grant is not None
+
+    time.sleep(0.01)
+    renewed = svc.renew(grant)
+    assert renewed.status == "renewed"
+    assert renewed.grant is not None
+    assert renewed.grant.lease_expires_at > grant.lease_expires_at
+
+    released = svc.release(grant)
+    assert released.status == "released"
+    session = pg_test_session_factory()
+    try:
+        lease = session.get(SourceExecutionLease, source.id)
+        assert lease.worker_id is None
+        assert lease.lease_token is None
+        assert lease.lease_expires_at is None
+        assert lease.heartbeat_at is None
+        assert lease.fencing_version >= 1
+    finally:
+        session.close()
+
+
+@pytest.mark.pg
+def test_pg_expired_lease_takeover_fences_previous_owner(pg_test_session_factory):
+    source = _seed_source(pg_test_session_factory)
+    owner_a = _pg_service(pg_test_session_factory, worker_id="pg-owner-a")
+    owner_b = _pg_service(pg_test_session_factory, worker_id="pg-owner-b")
+
+    acquired_a = owner_a.acquire(source.id)
+    assert acquired_a.status == "acquired"
+    grant_a = acquired_a.grant
+    assert grant_a is not None
+    _expire_lease(pg_test_session_factory, source.id)
+
+    acquired_b = owner_b.acquire(source.id)
+    assert acquired_b.status == "acquired"
+    grant_b = acquired_b.grant
+    assert grant_b is not None
+    assert grant_b.fencing_version > grant_a.fencing_version
+
+    session = pg_test_session_factory()
+    try:
+        with session.begin():
+            with pytest.raises(SourceLeaseLostError):
+                owner_a.validate_grant(session, grant_a)
+    finally:
+        session.close()
+
+    assert owner_a.release(grant_a).status == "lease_lost"
+    session = pg_test_session_factory()
+    try:
+        lease = session.get(SourceExecutionLease, source.id)
+        assert lease.worker_id == "pg-owner-b"
+        assert lease.fencing_version == grant_b.fencing_version
+        session.rollback()
+        with session.begin():
+            locked = owner_b.validate_grant(session, grant_b)
+            assert locked.id == source.id
+    finally:
+        session.close()
+    assert owner_b.release(grant_b).status == "released"
+
+
+@pytest.mark.pg
+def test_pg_stale_finalization_cannot_update_source_health(
+    pg_test_session_factory,
+):
+    source = _seed_source(pg_test_session_factory)
+    owner_a = _pg_service(pg_test_session_factory, worker_id="pg-owner-a")
+    owner_b = _pg_service(pg_test_session_factory, worker_id="pg-owner-b")
+
+    stale = owner_a.acquire(source.id)
+    assert stale.status == "acquired"
+    stale_grant = stale.grant
+    assert stale_grant is not None
+    _expire_lease(pg_test_session_factory, source.id)
+    active = owner_b.acquire(source.id)
+    assert active.status == "acquired"
+    active_grant = active.grant
+    assert active_grant is not None
+
+    # Feed the stale grant through BoardDiscoveryService's finalization path.
+    owner_b.acquire = lambda _source_id: AcquireLeaseOutcome(
+        status="acquired", grant=stale_grant
+    )
+    ingestion = JobIngestionService(
+        session_factory=pg_test_session_factory,
+        connector_factory=lambda p, r: _EmptyConnector(),
+        normalizer=JobNormalizer(),
+        classifier=EntryLevelClassifier(),
+        lease_service=owner_b,
+    )
+    board = BoardDiscoveryService(
+        session_factory=pg_test_session_factory,
+        ingestion_service=ingestion,
+        lease_service=owner_b,
+        clock=lambda: datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc),
+    )
+    try:
+        summary = board.discover_active_sources()
+
+        result = summary.results[0]
+        assert result.status == "failed"
+        assert result.error == "LeaseLost"
+        assert result.cleanup_error == "LeaseReleaseLost"
+
+        session = pg_test_session_factory()
+        try:
+            run = session.execute(select(DiscoveryRun)).scalar_one()
+            assert run.status == "failed"
+            assert run.error_message == "LeaseLost"
+            assert run.execution_metadata["terminal_failure"] == "LeaseLost"
+            refreshed = session.get(JobSource, source.id)
+            assert refreshed.last_checked_at is None
+            assert refreshed.last_success_at is None
+            assert refreshed.failure_count == 0
+            lease = session.get(SourceExecutionLease, source.id)
+            assert lease.worker_id == "pg-owner-b"
+            assert lease.fencing_version == active_grant.fencing_version
+        finally:
+            session.close()
+    finally:
+        owner_b.release(active_grant)
+
+    session = pg_test_session_factory()
+    try:
+        lease = session.get(SourceExecutionLease, source.id)
+        assert lease.worker_id is None  # owner_b released only its own grant
+    finally:
+        session.close()
+
+
+@pytest.mark.pg
+def test_pg_validation_lock_timeout_raises_validation_error(
+    pg_test_session_factory,
+):
+    source = _seed_source(pg_test_session_factory)
+    svc = _pg_service(
+        pg_test_session_factory,
+        worker_id="pg-lock-timeout",
+        lock_timeout_ms=100,
+    )
+    acquired = svc.acquire(source.id)
+    assert acquired.status == "acquired"
+    grant = acquired.grant
+    assert grant is not None
+
+    blocker = pg_test_session_factory()
+    validator = pg_test_session_factory()
+    try:
+        with blocker.begin():
+            blocker.execute(
+                select(JobSource)
+                .where(JobSource.id == source.id)
+                .with_for_update()
+            )
+            with validator.begin():
+                started = time.monotonic()
+                with pytest.raises(SourceLeaseValidationError):
+                    svc.validate_grant(validator, grant)
+                assert time.monotonic() - started < 3.0
+    finally:
+        try:
+            blocker.close()
+        finally:
+            validator.close()
+    assert svc.release(grant).status == "released"
+
+
+@pytest.mark.pg
+def test_pg_concurrent_acquire_only_one_owner(pg_test_session_factory):
+    source = _seed_source(pg_test_session_factory, board="concurrent")
+    svc_a = _pg_service(pg_test_session_factory, worker_id="pg-concurrent-a")
+    svc_b = _pg_service(pg_test_session_factory, worker_id="pg-concurrent-b")
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def acquire(name, svc):
+        barrier.wait(timeout=5.0)
+        outcomes[name] = svc.acquire(source.id)
+
+    threads = [
+        threading.Thread(target=acquire, args=("a", svc_a)),
+        threading.Thread(target=acquire, args=("b", svc_b)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15.0)
+        assert not thread.is_alive()
+
+    statuses = sorted(o.status for o in outcomes.values())
+    assert statuses == ["acquired", "already_leased"]
+    winner = outcomes["a"] if outcomes["a"].status == "acquired" else outcomes["b"]
+    assert winner.grant is not None
+    owning_svc = svc_a if winner is outcomes["a"] else svc_b
+    assert owning_svc.release(winner.grant).status == "released"
+
+
+@pytest.mark.pg
+def test_pg_finalization_source_lock_blocks_acquire_until_commit(
+    pg_test_session_factory,
+):
+    source = _seed_source(pg_test_session_factory)
+    owner = _pg_service(pg_test_session_factory, worker_id="pg-lock-owner")
+    # A short lock timeout makes the wait observable as acquisition_timeout.
+    other = _pg_service(
+        pg_test_session_factory,
+        worker_id="pg-lock-other",
+        lock_timeout_ms=150,
+    )
+    acquired = owner.acquire(source.id)
+    assert acquired.status == "acquired"
+    grant = acquired.grant
+    assert grant is not None
+
+    poster = pg_test_session_factory()
+    outcome_box = {}
+    acquire_attempt_started = threading.Event()
+
+    def try_acquire():
+        acquire_attempt_started.set()
+        outcome_box["outcome"] = other.acquire(source.id)
+
+    thread = threading.Thread(target=try_acquire, name="pg-acquire-lock-contender")
+    try:
+        with poster.begin():
+            locked = owner.validate_grant(poster, grant)
+            assert locked.id == source.id
+            thread.start()
+            assert acquire_attempt_started.wait(timeout=2.0)
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+            assert outcome_box["outcome"].status == "acquisition_timeout"
+
+        # Once the source lock is released, acquisition proceeds to the lease
+        # row and correctly reports that the original owner still holds it.
+        after_commit = other.acquire(source.id)
+        assert after_commit.status == "already_leased"
+    finally:
+        if thread.is_alive():
+            thread.join(timeout=5.0)
+        poster.close()
+    assert owner.release(grant).status == "released"

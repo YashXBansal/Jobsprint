@@ -15,9 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from app.models.job import JobSource, SourceExecutionLease
 from app.services.source_execution_lease_service import (
     LeaseGrant,
-    SourceConfigurationChangedError,
     SourceExecutionLeaseService,
-    SourceInactiveError,
     SourceLeaseLostError,
     SourceLeaseValidationError,
 )
@@ -441,39 +439,52 @@ def test_validate_grant_invalid_token(db_session, lease_service):
             lease_service.validate_grant(db_session, bad)
 
 
-def test_validate_grant_inactive_source_raises_source_inactive(db_session, lease_service):
+def test_validate_grant_returns_locked_row_when_source_inactive(db_session, lease_service):
+    """validate_grant validates ownership, not source business state."""
     source = _seed_source(db_session)
     source_id = source.id
     db_session.commit()
     grant = lease_service.acquire(source_id).grant
+    assert grant is not None
+
     db_session.execute(update(JobSource).where(JobSource.id == source_id).values(is_active=False))
     db_session.commit()
-    with pytest.raises(SourceInactiveError):
-        with db_session.begin():
-            lease_service.validate_grant(db_session, grant)
+
+    with db_session.begin():
+        locked = lease_service.validate_grant(db_session, grant)
+    assert locked.id == source_id
+    assert locked.is_active is False
 
 
-def test_validate_grant_config_drift_raises_source_configuration_changed(db_session, lease_service):
+def test_validate_grant_returns_locked_row_when_source_identity_drifts(db_session, lease_service):
+    """Identity validation belongs to ingestion, not lease ownership."""
     source = _seed_source(db_session)
     source_id = source.id
     db_session.commit()
     grant = lease_service.acquire(source_id).grant
+    assert grant is not None
+
     db_session.execute(
         update(JobSource).where(JobSource.id == source_id).values(company_name="Different Corp")
     )
     db_session.commit()
-    with pytest.raises(SourceConfigurationChangedError):
-        with db_session.begin():
-            lease_service.validate_grant(db_session, grant)
+
+    with db_session.begin():
+        locked = lease_service.validate_grant(db_session, grant)
+    assert locked.id == source_id
+    assert locked.company_name == "Different Corp"
 
 
 def test_validation_refreshes_stale_source_orm(db_session, lease_service):
+    """A stale ORM object must not conceal an external source update."""
     source = _seed_source(db_session)
     source_id = source.id
     db_session.commit()
     grant = lease_service.acquire(source_id).grant
+    assert grant is not None
+
     stale = db_session.get(JobSource, source_id)
-    assert stale.is_active is True
+    assert stale is not None and stale.is_active is True
 
     other = sessionmaker(bind=db_session.get_bind(), future=True)()
     try:
@@ -482,8 +493,11 @@ def test_validation_refreshes_stale_source_orm(db_session, lease_service):
     finally:
         other.close()
 
-    with pytest.raises(SourceInactiveError):
-        lease_service.validate_grant(db_session, grant)
+    # db_session.get() above autobegan the caller's transaction; do not begin
+    # another transaction here. validate_grant owns only its savepoints.
+    locked = lease_service.validate_grant(db_session, grant)
+    assert locked.id == source_id
+    assert locked.is_active is False
 
 
 def test_validation_rejects_stale_token_fencing(db_session, lease_service):

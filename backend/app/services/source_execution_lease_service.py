@@ -35,20 +35,6 @@ class SourceLeaseValidationError(Exception):
         super().__init__(message)
 
 
-class SourceInactiveError(Exception):
-    """Operator deactivated the source during discovery."""
-
-    def __init__(self, message: str = "Source is inactive.") -> None:
-        super().__init__(message)
-
-
-class SourceConfigurationChangedError(Exception):
-    """Registered source identity differs from the immutable snapshot."""
-
-    def __init__(self, message: str = "Source configuration changed.") -> None:
-        super().__init__(message)
-
-
 class TerminalFailureReason(str, Enum):
     LEASE_LOST = "LeaseLost"
     HEARTBEAT_FAILED = "HeartbeatFailed"
@@ -450,6 +436,12 @@ class SourceExecutionLeaseService:
     # --- validation (two-savepoint protocol) -----------------------------
 
     def validate_grant(self, session: Session, grant: LeaseGrant) -> JobSource:
+        """Validate lease ownership and return the locked, refreshed source row.
+
+        This method validates lease ownership only: worker, token, fencing
+        version, and expiry. Source activation and immutable source identity
+        are business-domain checks performed by JobIngestionService.
+        """
         if session.new or session.dirty or session.deleted:
             raise SourceLeaseValidationError(
                 "Session has pending changes; refusing to autoflush during validation."
@@ -491,16 +483,6 @@ class SourceExecutionLeaseService:
                 raise SourceLeaseValidationError()
             if source is None:
                 raise SourceLeaseLostError()
-            if not source.is_active:
-                raise SourceInactiveError()
-            provider, region, board, company = _identity_from_source(source)
-            if (
-                provider != (grant.ats_provider or "").strip().lower()
-                or region != (grant.api_region or "global").strip().lower()
-                or board != (grant.board_identifier or "").strip()
-                or company != (grant.company_name or "").strip()
-            ):
-                raise SourceConfigurationChangedError()
             if dialect == "postgresql":
                 try:
                     session.execute(text(f"SET LOCAL statement_timeout = '{prior_stmt}'"))
@@ -508,7 +490,7 @@ class SourceExecutionLeaseService:
                 except SQLAlchemyError:
                     raise SourceLeaseValidationError()
             outer.commit()
-        except (SourceLeaseLostError, SourceInactiveError, SourceConfigurationChangedError, SourceLeaseValidationError):
+        except (SourceLeaseLostError, SourceLeaseValidationError):
             try:
                 outer.rollback()
             except Exception:

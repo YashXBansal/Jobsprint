@@ -40,6 +40,12 @@ from app.services.connectors.greenhouse import GreenhouseConnector
 from app.services.connectors.lever import LeverConnector
 from app.services.entry_level_classifier import EntryLevelClassifier
 from app.services.job_normalizer import JobNormalizer, html_to_plain_text
+from app.services.source_execution_lease_service import (
+    LeaseGrant,
+    SourceExecutionLeaseService,
+    SourceLeaseLostError,
+    SourceLeaseValidationError,
+)
 from app.services.job_url_resolver import ResolvedJobUrl, resolve_job_url
 
 MAX_CONCURRENCY_RETRIES = 2
@@ -79,6 +85,18 @@ class PostingIdentityConflictError(JobIngestionError):
 
 class IngestionPersistenceError(JobIngestionError):
     """Raised when database persistence fails or rolls back."""
+
+
+class SourceInactiveError(JobIngestionError):
+    """Operator deactivated the source during discovery."""
+
+
+class SourceConfigurationChangedError(PostingNormalizationError):
+    """Registered source identity differs from the immutable snapshot."""
+
+
+class LeaseServiceNotConfiguredError(JobIngestionError):
+    """Discovery persistence called without a configured lease service."""
 
 
 class PersistenceDisposition(str, Enum):
@@ -448,12 +466,19 @@ class JobIngestionService:
         connector_factory: Optional[Callable[[str, str], BaseConnector]] = None,
         normalizer: Optional[JobNormalizer] = None,
         classifier: Optional[EntryLevelClassifier] = None,
+        lease_service: Optional[SourceExecutionLeaseService] = None,
     ) -> None:
         self._session_factory = session_factory
         self._url_resolver = url_resolver
         self._connector_factory = connector_factory or self._default_connector_factory
         self._normalizer = normalizer or JobNormalizer()
         self._classifier = classifier or EntryLevelClassifier()
+        self._lease_service = lease_service
+
+    @property
+    def lease_service(self) -> Optional[SourceExecutionLeaseService]:
+        """Read-only access to the injected lease service for composition checks."""
+        return self._lease_service
 
     @staticmethod
     def _default_connector_factory(provider: str, api_region: str) -> BaseConnector:
@@ -928,22 +953,41 @@ class JobIngestionService:
         source_config: ConnectorSourceConfig,
         *,
         source_id: uuid.UUID,
+        lease_grant: LeaseGrant,
         discovered_at: Optional[datetime] = None,
     ) -> DiscoveredPostingResult:
-        """Persist one posting discovered via a registered source.
+        """Persist one posting discovered via a registered, leased source.
 
         Reuses the ingestion transformation and persistence sequence. Never
         creates, reactivates, or mutates source health fields. Never clears
         ``closed_at`` on an existing posting. Bounded identity-race retry is
         preserved (one session per attempt, new session on recognized unique
-        race).
+        race). Every attempt must validate the same immutable lease grant.
         """
         if raw_posting is None or not isinstance(raw_posting, RawJobPosting):
             raise PostingNormalizationError("A RawJobPosting instance is required.")
         if source_config is None or not isinstance(source_config, ConnectorSourceConfig):
             raise PostingNormalizationError("A ConnectorSourceConfig is required.")
+
+        # Fail closed before normalization or database work.
+        if self._lease_service is None:
+            raise LeaseServiceNotConfiguredError(
+                "Discovery persistence requires a configured lease service."
+            )
+        if lease_grant is None:
+            raise LeaseServiceNotConfiguredError(
+                "Discovery persistence requires a lease grant."
+            )
         if not isinstance(source_id, uuid.UUID):
             raise PostingNormalizationError("source_id must be a UUID.")
+        if not isinstance(lease_grant, LeaseGrant):
+            raise LeaseServiceNotConfiguredError(
+                "lease_grant must be a LeaseGrant instance."
+            )
+        if lease_grant.source_id != source_id:
+            raise SourceLeaseLostError(
+                "Lease grant source_id does not match the target source_id."
+            )
 
         fetched_at = discovered_at or _utc_now()
 
@@ -1029,44 +1073,80 @@ class JobIngestionService:
             fetched_at=fetched_at,
         )
 
-        return self._persist_discovered_atomically(prepared, source_id=source_id)
+        return self._persist_discovered_atomically(
+            prepared,
+            source_id=source_id,
+            lease_grant=lease_grant,
+        )
 
     def _persist_discovered_atomically(
         self,
         prepared: _PreparedIngestion,
         *,
         source_id: uuid.UUID,
+        lease_grant: LeaseGrant,
     ) -> DiscoveredPostingResult:
+        # Defence in depth: enforce grant/service configuration before opening
+        # a session. A grant for source A can never authorize source B.
+        if not isinstance(lease_grant, LeaseGrant):
+            raise LeaseServiceNotConfiguredError(
+                "lease_grant must be a LeaseGrant instance."
+            )
+        if lease_grant.source_id != source_id:
+            raise SourceLeaseLostError(
+                "Lease grant source_id does not match the target source_id."
+            )
+        if self._lease_service is None:
+            raise LeaseServiceNotConfiguredError(
+                "Discovery persistence requires a configured lease service."
+            )
+
         for attempt in range(MAX_CONCURRENCY_RETRIES + 1):
             session = self._session_factory()
             try:
                 with session.begin():
-                    source = session.get(JobSource, source_id)
-                    if source is None:
-                        raise PostingIdentityConflictError(
-                            "Registered source no longer exists."
-                        )
+                    # Must be the first DB/business operation in every retry.
+                    source = self._lease_service.validate_grant(session, lease_grant)
                     if not source.is_active:
-                        raise PostingIdentityConflictError(
-                            "Registered source is inactive."
-                        )
+                        raise SourceInactiveError("Registered source is inactive.")
+
+                    # Compare the locked source row to the grant's immutable
+                    # identity snapshot before considering the prepared config.
+                    grant_provider = (lease_grant.ats_provider or "").strip().lower()
+                    grant_region = _normalize_api_region(lease_grant.api_region)
+                    grant_board = (lease_grant.board_identifier or "").strip()
+                    grant_company = _clean_optional_str(lease_grant.company_name) or ""
 
                     expected_provider = (source.ats_provider or "").strip().lower()
-                    expected_board = (source.board_identifier or "").strip()
                     expected_region = _normalize_api_region(source.api_region)
+                    expected_board = (source.board_identifier or "").strip()
                     expected_company = _clean_optional_str(source.company_name) or ""
 
+                    if (
+                        grant_provider != expected_provider
+                        or grant_region != expected_region
+                        or grant_board != expected_board
+                        or grant_company != expected_company
+                    ):
+                        raise SourceConfigurationChangedError(
+                            "Registered source identity differs from the immutable lease grant."
+                        )
+
+                    # Independently compare the prepared config against the
+                    # locked row so neither source of identity can bypass the
+                    # other.
                     actual_provider = (prepared.source_config.ats_provider or "").strip().lower()
+                    actual_region = _normalize_api_region(prepared.api_region)
                     actual_board = (prepared.source_config.board_identifier or "").strip()
                     actual_company = _clean_optional_str(prepared.source_config.company_name) or ""
 
                     if (
                         expected_provider != actual_provider
+                        or expected_region != actual_region
                         or expected_board != actual_board
-                        or expected_region != prepared.api_region
                         or expected_company != actual_company
                     ):
-                        raise PostingNormalizationError(
+                        raise SourceConfigurationChangedError(
                             "Source configuration does not match the registered source."
                         )
 
@@ -1083,6 +1163,16 @@ class JobIngestionService:
                         source_id=source.id,
                     )
                 return result
+            except (
+                SourceLeaseLostError,
+                SourceLeaseValidationError,
+                SourceInactiveError,
+                SourceConfigurationChangedError,
+                LeaseServiceNotConfiguredError,
+            ):
+                if session.in_transaction():
+                    session.rollback()
+                raise
             except JobIngestionError:
                 if session.in_transaction():
                     session.rollback()
