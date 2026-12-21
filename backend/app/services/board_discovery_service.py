@@ -23,6 +23,9 @@ Boundaries honored here:
 - Lock ordering: JobSource -> SourceExecutionLease wherever both are touched.
   Renewal touches only the lease row; release locks JobSource first and then
   conditionally updates the lease.
+- Read-only preview performs SELECT-only inspection of registered JobSource rows
+  without acquiring or inspecting leases, creating runs, fetching, updating
+  health, or otherwise writing.
 """
 
 from __future__ import annotations
@@ -163,6 +166,33 @@ class BoardDiscoverySummary:
     sources_skipped: int = 0
 
 
+@dataclass(frozen=True)
+class SourceDiscoveryPreview:
+    source_id: uuid.UUID
+    ats_provider: Optional[str]
+    api_region: Optional[str]
+    board_identifier: Optional[str]
+    company_name: Optional[str]
+    is_active: bool
+    eligible: bool
+    reason: Optional[str]
+
+
+@dataclass(frozen=True)
+class DiscoveryPreviewSummary:
+    sources_considered: int
+    sources_eligible: int
+    sources_ineligible: int
+    results: tuple[SourceDiscoveryPreview, ...]
+
+    def __post_init__(self) -> None:
+        if self.sources_considered != self.sources_eligible + self.sources_ineligible:
+            raise ValueError(
+                "sources_considered must equal "
+                "sources_eligible + sources_ineligible."
+            )
+
+
 def _snapshot_from_source_row(row: JobSource) -> Optional[_SourceSnapshot]:
     board = (row.board_identifier or "").strip()
     provider = (row.ats_provider or "").strip().lower()
@@ -176,6 +206,46 @@ def _snapshot_from_source_row(row: JobSource) -> Optional[_SourceSnapshot]:
         api_region=region,
         board_identifier=board,
         company_name=company,
+    )
+
+
+def _preview_from_source_row(row: JobSource) -> SourceDiscoveryPreview:
+    """Build a static preview using the batch snapshot eligibility predicate."""
+    snapshot = _snapshot_from_source_row(row)
+    is_active = bool(row.is_active)
+
+    if snapshot is not None:
+        ats_provider: Optional[str] = snapshot.ats_provider
+        api_region: Optional[str] = snapshot.api_region
+        board_identifier: Optional[str] = snapshot.board_identifier
+        company_name: Optional[str] = snapshot.company_name
+    else:
+        ats_provider = _clean_optional_str(row.ats_provider)
+        if ats_provider is not None:
+            ats_provider = ats_provider.lower()
+        api_region = _normalize_api_region(row.api_region)
+        board_identifier = _clean_optional_str(row.board_identifier)
+        company_name = _clean_optional_str(row.company_name)
+
+    if not is_active:
+        eligible = False
+        reason: Optional[str] = "SourceInactive"
+    elif snapshot is None:
+        eligible = False
+        reason = "SourceNotDiscoverable"
+    else:
+        eligible = True
+        reason = None
+
+    return SourceDiscoveryPreview(
+        source_id=row.id,
+        ats_provider=ats_provider,
+        api_region=api_region,
+        board_identifier=board_identifier,
+        company_name=company_name,
+        is_active=is_active,
+        eligible=eligible,
+        reason=reason,
     )
 
 
@@ -266,6 +336,56 @@ class BoardDiscoveryService:
             sources_failed=failed,
             sources_skipped=skipped,
             results=tuple(results),
+        )
+
+    def preview_discovery(
+        self, source_id: Optional[uuid.UUID] = None
+    ) -> DiscoveryPreviewSummary:
+        """Return a read-only, point-in-time discovery eligibility preview.
+
+        When ``source_id`` is None, this performs a read-only SELECT inspection
+        of all registered JobSource rows (including inactive and misconfigured
+        rows), ordered consistently with batch source selection with the source
+        UUID as a stable tie-breaker. For a specific ``source_id``, only that
+        source is inspected; a missing row raises DiscoverySourceNotFoundError.
+
+        This method never acquires, renews, releases, or validates leases; it
+        never inspects lease state, creates a DiscoveryRun, starts a heartbeat,
+        constructs or invokes a connector, calls the injected clock, updates
+        source health, or performs any database write. ``eligible=True`` only
+        means the row is currently active and has complete board configuration;
+        it does not imply lease availability or discovery success.
+        """
+        if source_id is not None and not isinstance(source_id, uuid.UUID):
+            raise TypeError("source_id must be a uuid.UUID or None.")
+
+        session = self._session_factory()
+        try:
+            if source_id is None:
+                stmt = select(JobSource).order_by(
+                    JobSource.ats_provider.asc(),
+                    JobSource.api_region.asc(),
+                    JobSource.board_identifier.asc(),
+                    JobSource.id.asc(),
+                )
+                rows = list(session.execute(stmt).scalars().all())
+            else:
+                row = session.get(JobSource, source_id)
+                if row is None:
+                    raise DiscoverySourceNotFoundError(
+                        f"JobSource {source_id} was not found."
+                    )
+                rows = [row]
+            previews = tuple(_preview_from_source_row(row) for row in rows)
+        finally:
+            session.close()
+
+        sources_eligible = sum(1 for item in previews if item.eligible)
+        return DiscoveryPreviewSummary(
+            sources_considered=len(previews),
+            sources_eligible=sources_eligible,
+            sources_ineligible=len(previews) - sources_eligible,
+            results=previews,
         )
 
     # -- source selection --------------------------------------------------

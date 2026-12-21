@@ -6,12 +6,13 @@ Deterministic. No live ATS calls. Uses the existing ``db_session`` fixture
 
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import sessionmaker
 
 from app.models.job import (
@@ -26,8 +27,10 @@ from app.models.job import (
 from app.services.board_discovery_service import (
     BoardDiscoveryService,
     BoardDiscoverySummary,
+    DiscoveryPreviewSummary,
     DiscoverySourceNotFoundError,
     DiscoverySourceResult,
+    SourceDiscoveryPreview,
     SourceNotDiscoverableError,
 )
 from app.services.connectors.base import (
@@ -1401,3 +1404,676 @@ def test_batch_discovery_selection_ordering_and_aggregation_remain_unchanged(
         ("greenhouse", "global"),
         ("lever", "global"),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.5.5 Unit 3 - read-only discovery preview
+# ---------------------------------------------------------------------------
+
+
+def _fail_if_called(name: str):
+    def _fail(*args, **kwargs):
+        raise AssertionError(f"{name} must not be called during preview")
+
+    return _fail
+
+
+class _TrackingSession:
+    def __init__(self, inner, *, fail_execute: bool = False):
+        self._inner = inner
+        self._fail_execute = fail_execute
+        self.close_count = 0
+
+    def execute(self, *args, **kwargs):
+        if self._fail_execute:
+            raise RuntimeError("simulated preview read failure")
+        return self._inner.execute(*args, **kwargs)
+
+    def close(self):
+        self.close_count += 1
+        self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class _TrackingSessionFactory:
+    def __init__(self, base_factory, *, fail_execute: bool = False):
+        self._base_factory = base_factory
+        self._fail_execute = fail_execute
+        self.sessions: List[_TrackingSession] = []
+
+    def __call__(self):
+        session = _TrackingSession(
+            self._base_factory(), fail_execute=self._fail_execute
+        )
+        self.sessions.append(session)
+        return session
+
+
+def test_preview_empty_registry_returns_zero_counts_and_empty_results(
+    db_session, session_factory
+):
+    svc = _service(session_factory, connectors_by_provider={})
+
+    summary = svc.preview_discovery()
+
+    assert isinstance(summary, DiscoveryPreviewSummary)
+    assert summary.sources_considered == 0
+    assert summary.sources_eligible == 0
+    assert summary.sources_ineligible == 0
+    assert summary.results == ()
+    assert isinstance(summary.results, tuple)
+    assert (
+        summary.sources_considered
+        == summary.sources_eligible + summary.sources_ineligible
+    )
+
+
+def test_preview_all_valid_active_sources_are_eligible_with_normalized_fields(
+    db_session, session_factory
+):
+    first = _seed_source(
+        db_session,
+        provider=" Greenhouse ",
+        api_region=" EU ",
+        board_identifier=" board-1 ",
+        company_name=" Acme Corp ",
+    )
+    second = _seed_source(
+        db_session,
+        provider="lever",
+        api_region="global",
+        board_identifier="globex",
+        company_name="Globex",
+    )
+    db_session.commit()
+
+    summary = _service(
+        session_factory, connectors_by_provider={}
+    ).preview_discovery()
+
+    assert summary.sources_considered == 2
+    assert summary.sources_eligible == 2
+    assert summary.sources_ineligible == 0
+    assert (
+        summary.sources_considered
+        == summary.sources_eligible + summary.sources_ineligible
+    )
+    assert len(summary.results) == 2
+    by_id = {item.source_id: item for item in summary.results}
+    first_preview = by_id[first.id]
+    second_preview = by_id[second.id]
+    assert isinstance(first_preview, SourceDiscoveryPreview)
+    assert first_preview.ats_provider == "greenhouse"
+    assert first_preview.api_region == "eu"
+    assert first_preview.board_identifier == "board-1"
+    assert first_preview.company_name == "Acme Corp"
+    assert first_preview.is_active is True
+    assert first_preview.eligible is True
+    assert first_preview.reason is None
+    assert second_preview.ats_provider == "lever"
+    assert second_preview.api_region == "global"
+    assert second_preview.board_identifier == "globex"
+    assert second_preview.company_name == "Globex"
+    assert second_preview.eligible is True
+    assert second_preview.reason is None
+
+
+def test_preview_dataclasses_are_frozen_and_results_are_immutable_tuple(
+    db_session, session_factory
+):
+    _seed_source(db_session, board_identifier="acme")
+    db_session.commit()
+
+    summary = _service(
+        session_factory, connectors_by_provider={}
+    ).preview_discovery()
+    preview = summary.results[0]
+
+    assert isinstance(summary.results, tuple)
+    with pytest.raises(FrozenInstanceError):
+        preview.eligible = False
+    with pytest.raises(FrozenInstanceError):
+        summary.sources_considered = 0
+    with pytest.raises(ValueError, match="sources_considered"):
+        DiscoveryPreviewSummary(
+            sources_considered=2,
+            sources_eligible=1,
+            sources_ineligible=0,
+            results=(),
+        )
+
+
+def test_preview_inactive_source_reports_source_inactive_reason(
+    db_session, session_factory
+):
+    active = _seed_source(db_session, board_identifier="active")
+    inactive = _seed_source(
+        db_session,
+        provider=" Lever ",
+        api_region=" EU ",
+        board_identifier=" inactive ",
+        company_name=" Inactive Corp ",
+        is_active=False,
+    )
+    db_session.commit()
+
+    summary = _service(
+        session_factory, connectors_by_provider={}
+    ).preview_discovery()
+
+    assert summary.sources_considered == 2
+    assert summary.sources_eligible == 1
+    assert summary.sources_ineligible == 1
+    by_id = {item.source_id: item for item in summary.results}
+    assert by_id[active.id].eligible is True
+    assert by_id[active.id].reason is None
+    inactive_preview = by_id[inactive.id]
+    assert inactive_preview.is_active is False
+    assert inactive_preview.eligible is False
+    assert inactive_preview.reason == "SourceInactive"
+    assert inactive_preview.ats_provider == "lever"
+    assert inactive_preview.api_region == "eu"
+    assert inactive_preview.board_identifier == "inactive"
+    assert inactive_preview.company_name == "Inactive Corp"
+
+
+@pytest.mark.parametrize(
+    "overrides, expected_fields",
+    [
+        pytest.param(
+            {
+                "board_identifier": None,
+                "careers_url": "https://acme.example.com/careers",
+            },
+            {
+                "ats_provider": "greenhouse",
+                "api_region": "global",
+                "board_identifier": None,
+                "company_name": "Acme Corp",
+            },
+            id="missing-board",
+        ),
+        pytest.param(
+            {"board_identifier": "   "},
+            {
+                "ats_provider": "greenhouse",
+                "api_region": "global",
+                "board_identifier": None,
+                "company_name": "Acme Corp",
+            },
+            id="blank-board",
+        ),
+        pytest.param(
+            {"provider": "   "},
+            {
+                "ats_provider": None,
+                "api_region": "global",
+                "board_identifier": "acme",
+                "company_name": "Acme Corp",
+            },
+            id="blank-provider",
+        ),
+        pytest.param(
+            {"company_name": "   "},
+            {
+                "ats_provider": "greenhouse",
+                "api_region": "global",
+                "board_identifier": "acme",
+                "company_name": None,
+            },
+            id="blank-company",
+        ),
+    ],
+)
+def test_preview_active_incomplete_configuration_reports_not_discoverable(
+    db_session, session_factory, overrides, expected_fields
+):
+    source = _seed_source(db_session, **overrides)
+    db_session.commit()
+
+    summary = _service(
+        session_factory, connectors_by_provider={}
+    ).preview_discovery()
+
+    assert summary.sources_considered == 1
+    assert summary.sources_eligible == 0
+    assert summary.sources_ineligible == 1
+    assert (
+        summary.sources_considered
+        == summary.sources_eligible + summary.sources_ineligible
+    )
+    preview = summary.results[0]
+    assert preview.source_id == source.id
+    assert preview.is_active is True
+    assert preview.eligible is False
+    assert preview.reason == "SourceNotDiscoverable"
+    for field, expected in expected_fields.items():
+        assert getattr(preview, field) == expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param(
+            {
+                "board_identifier": None,
+                "careers_url": "https://acme.example.com/careers",
+            },
+            id="missing-board",
+        ),
+        pytest.param({"board_identifier": "   "}, id="blank-board"),
+        pytest.param({"provider": "   "}, id="blank-provider"),
+        pytest.param({"company_name": "   "}, id="blank-company"),
+    ],
+)
+def test_preview_inactive_takes_precedence_over_incomplete_configuration(
+    db_session, session_factory, overrides
+):
+    source = _seed_source(db_session, is_active=False, **overrides)
+    db_session.commit()
+
+    summary = _service(
+        session_factory, connectors_by_provider={}
+    ).preview_discovery()
+
+    assert summary.sources_considered == 1
+    assert summary.sources_eligible == 0
+    assert summary.sources_ineligible == 1
+    preview = summary.results[0]
+    assert preview.source_id == source.id
+    assert preview.is_active is False
+    assert preview.eligible is False
+    assert preview.reason == "SourceInactive"
+
+
+def test_preview_single_source_returns_exactly_one_eligible_entry(
+    db_session, session_factory
+):
+    target = _seed_source(
+        db_session,
+        provider=" Greenhouse ",
+        api_region=" EU ",
+        board_identifier=" target-board ",
+        company_name=" Target Corp ",
+    )
+    _seed_source(db_session, board_identifier="other-board")
+    db_session.commit()
+
+    summary = _service(
+        session_factory, connectors_by_provider={}
+    ).preview_discovery(target.id)
+
+    assert summary.sources_considered == 1
+    assert summary.sources_eligible == 1
+    assert summary.sources_ineligible == 0
+    assert len(summary.results) == 1
+    preview = summary.results[0]
+    assert preview.source_id == target.id
+    assert preview.ats_provider == "greenhouse"
+    assert preview.api_region == "eu"
+    assert preview.board_identifier == "target-board"
+    assert preview.company_name == "Target Corp"
+    assert preview.is_active is True
+    assert preview.eligible is True
+    assert preview.reason is None
+
+
+@pytest.mark.parametrize(
+    "overrides, is_active, expected_reason",
+    [
+        pytest.param({}, False, "SourceInactive", id="inactive"),
+        pytest.param(
+            {"company_name": "   "},
+            True,
+            "SourceNotDiscoverable",
+            id="not-discoverable",
+        ),
+    ],
+)
+def test_preview_single_ineligible_source_returns_one_entry_with_reason(
+    db_session, session_factory, overrides, is_active, expected_reason
+):
+    target = _seed_source(
+        db_session, is_active=is_active, **overrides
+    )
+    _seed_source(db_session, board_identifier="other-board")
+    db_session.commit()
+
+    summary = _service(
+        session_factory, connectors_by_provider={}
+    ).preview_discovery(target.id)
+
+    assert summary.sources_considered == 1
+    assert summary.sources_eligible == 0
+    assert summary.sources_ineligible == 1
+    assert len(summary.results) == 1
+    preview = summary.results[0]
+    assert preview.source_id == target.id
+    assert preview.is_active is is_active
+    assert preview.eligible is False
+    assert preview.reason == expected_reason
+
+
+def test_preview_single_missing_source_raises_not_found_and_closes_session(
+    db_session, session_factory
+):
+    tracker = _TrackingSessionFactory(session_factory)
+    svc = _service(tracker, connectors_by_provider={})
+
+    with pytest.raises(DiscoverySourceNotFoundError):
+        svc.preview_discovery(uuid.uuid4())
+
+    assert len(tracker.sessions) == 1
+    assert tracker.sessions[0].close_count == 1
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+
+
+@pytest.mark.parametrize(
+    "invalid_source_id",
+    [
+        pytest.param("not-a-uuid", id="string"),
+        pytest.param(123, id="integer"),
+        pytest.param([], id="list"),
+    ],
+)
+def test_preview_rejects_invalid_source_id_type_without_session_or_lease_activity(
+    db_session, session_factory, monkeypatch, invalid_source_id
+):
+    tracker = _TrackingSessionFactory(session_factory)
+    clock_calls: list = []
+
+    def clock():
+        clock_calls.append(True)
+        return datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+
+    svc = _service(tracker, connectors_by_provider={}, clock=clock)
+    for method_name in ("acquire", "renew", "release", "validate_grant"):
+        monkeypatch.setattr(
+            svc._lease_service,
+            method_name,
+            _fail_if_called(method_name),
+        )
+
+    with pytest.raises(TypeError, match="uuid.UUID"):
+        svc.preview_discovery(invalid_source_id)
+
+    assert tracker.sessions == []
+    assert clock_calls == []
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+
+
+def test_preview_ordering_uses_selection_keys_with_stable_uuid_tiebreaker(
+    db_session, session_factory
+):
+    high_id = uuid.UUID(int=0xC8)
+    low_id = uuid.UUID(int=0xA0)
+    tie_high = JobSource(
+        id=high_id,
+        ats_provider="ashby",
+        api_region="global",
+        board_identifier=None,
+        company_name="Tie High",
+        careers_url="https://tie-high.example.com/careers",
+        is_active=True,
+        failure_count=0,
+    )
+    tie_low = JobSource(
+        id=low_id,
+        ats_provider="ashby",
+        api_region="global",
+        board_identifier=None,
+        company_name="Tie Low",
+        careers_url="https://tie-low.example.com/careers",
+        is_active=True,
+        failure_count=0,
+    )
+    db_session.add_all([tie_high, tie_low])
+    greenhouse = _seed_source(
+        db_session, provider="greenhouse", board_identifier="z-board"
+    )
+    lever = _seed_source(
+        db_session, provider="lever", board_identifier="a-board"
+    )
+    db_session.commit()
+    svc = _service(session_factory, connectors_by_provider={})
+
+    first = svc.preview_discovery()
+    second = svc.preview_discovery()
+
+    assert [item.source_id for item in first.results] == [
+        item.source_id for item in second.results
+    ]
+    tied_ids = [
+        item.source_id
+        for item in first.results
+        if item.source_id in (high_id, low_id)
+    ]
+    assert tied_ids == [low_id, high_id]
+    distinct_ids = [
+        item.source_id
+        for item in first.results
+        if item.source_id in (greenhouse.id, lever.id)
+    ]
+    assert distinct_ids == [greenhouse.id, lever.id]
+
+
+def test_preview_does_not_call_lease_service_and_ignores_existing_lease_state(
+    db_session, session_factory, monkeypatch
+):
+    source = _seed_source(db_session, board_identifier="leased")
+    db_session.commit()
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+    )
+    acquired = svc._lease_service.acquire(source.id)
+    assert acquired.status == "acquired"
+    db_session.expire_all()
+    lease_before = db_session.get(SourceExecutionLease, source.id)
+    assert lease_before is not None
+    lease_state_before = (
+        lease_before.worker_id,
+        lease_before.lease_token,
+        lease_before.lease_expires_at,
+        lease_before.heartbeat_at,
+        lease_before.fencing_version,
+    )
+    for method_name in ("acquire", "renew", "release", "validate_grant"):
+        monkeypatch.setattr(
+            svc._lease_service,
+            method_name,
+            _fail_if_called(method_name),
+        )
+    monkeypatch.setattr(svc, "_make_heartbeat", _fail_if_called("_make_heartbeat"))
+
+    summary = svc.preview_discovery()
+
+    assert summary.sources_considered == 1
+    assert summary.sources_eligible == 1
+    preview = summary.results[0]
+    assert preview.eligible is True
+    assert preview.reason is None
+    db_session.expire_all()
+    lease_after = db_session.get(SourceExecutionLease, source.id)
+    assert lease_after is not None
+    lease_state_after = (
+        lease_after.worker_id,
+        lease_after.lease_token,
+        lease_after.lease_expires_at,
+        lease_after.heartbeat_at,
+        lease_after.fencing_version,
+    )
+    assert lease_state_after == lease_state_before
+    assert len(db_session.execute(select(SourceExecutionLease)).scalars().all()) == 1
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+
+
+def test_preview_has_no_writes_health_changes_connector_or_clock_side_effects(
+    db_session, session_factory, monkeypatch
+):
+    checked_at = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+    success_at = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+    active = _seed_source(
+        db_session, board_identifier="acme", company_name="Acme Corp"
+    )
+    active.failure_count = 5
+    active.last_checked_at = checked_at
+    active.last_success_at = success_at
+    inactive = _seed_source(
+        db_session, board_identifier="inactive", is_active=False
+    )
+    broken = _seed_source(db_session, board_identifier="   ")
+    db_session.commit()
+    recorded_configs: list = []
+    clock_calls: list = []
+
+    def clock():
+        clock_calls.append(True)
+        return datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        clock=clock,
+        recorded_configs=recorded_configs,
+    )
+    for method_name in ("acquire", "renew", "release", "validate_grant"):
+        monkeypatch.setattr(
+            svc._lease_service,
+            method_name,
+            _fail_if_called(method_name),
+        )
+    monkeypatch.setattr(svc, "_make_heartbeat", _fail_if_called("_make_heartbeat"))
+    monkeypatch.setattr(
+        svc._ingestion,
+        "build_connector",
+        _fail_if_called("build_connector"),
+    )
+    monkeypatch.setattr(
+        svc._ingestion,
+        "persist_discovered_posting",
+        _fail_if_called("persist_discovered_posting"),
+    )
+
+    summary = svc.preview_discovery()
+
+    assert summary.sources_considered == 3
+    assert summary.sources_eligible == 1
+    assert summary.sources_ineligible == 2
+    assert clock_calls == []
+    assert recorded_configs == []
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    assert db_session.execute(select(SourceExecutionLease)).scalars().all() == []
+    assert db_session.execute(select(Job)).scalars().all() == []
+    assert db_session.execute(select(JobSourcePosting)).scalars().all() == []
+    db_session.expire_all()
+    active_after = db_session.get(JobSource, active.id)
+    assert active_after is not None
+    assert active_after.failure_count == 5
+    assert _as_utc(active_after.last_checked_at) == checked_at
+    assert _as_utc(active_after.last_success_at) == success_at
+    assert active_after.is_active is True
+    assert active_after.board_identifier == "acme"
+    inactive_after = db_session.get(JobSource, inactive.id)
+    assert inactive_after is not None
+    assert inactive_after.failure_count == 0
+    assert inactive_after.last_checked_at is None
+    assert inactive_after.last_success_at is None
+    broken_after = db_session.get(JobSource, broken.id)
+    assert broken_after is not None
+    assert broken_after.board_identifier == "   "
+    assert broken_after.failure_count == 0
+
+
+def test_preview_closes_session_on_success(db_session, session_factory):
+    _seed_source(db_session, board_identifier="acme")
+    db_session.commit()
+    tracker = _TrackingSessionFactory(session_factory)
+
+    summary = _service(tracker, connectors_by_provider={}).preview_discovery()
+
+    assert summary.sources_considered == 1
+    assert len(tracker.sessions) == 1
+    assert tracker.sessions[0].close_count == 1
+
+
+def test_preview_closes_session_on_domain_and_database_exceptions(
+    db_session, session_factory
+):
+    missing_tracker = _TrackingSessionFactory(session_factory)
+    missing_svc = _service(missing_tracker, connectors_by_provider={})
+
+    with pytest.raises(DiscoverySourceNotFoundError):
+        missing_svc.preview_discovery(uuid.uuid4())
+
+    assert len(missing_tracker.sessions) == 1
+    assert missing_tracker.sessions[0].close_count == 1
+
+    failing_tracker = _TrackingSessionFactory(session_factory, fail_execute=True)
+    failing_svc = _service(failing_tracker, connectors_by_provider={})
+
+    with pytest.raises(RuntimeError, match="simulated preview read failure"):
+        failing_svc.preview_discovery()
+
+    assert len(failing_tracker.sessions) == 1
+    assert failing_tracker.sessions[0].close_count == 1
+
+
+def test_preview_emits_only_select_statements(db_session, session_factory):
+    _seed_source(db_session, board_identifier="acme")
+    _seed_source(db_session, board_identifier="other", is_active=False)
+    db_session.commit()
+    statements: list = []
+
+    def capture_statement(
+        conn, cursor, statement, parameters, context, executemany
+    ):
+        statements.append(statement)
+
+    bind = db_session.get_bind()
+    event.listen(bind, "before_cursor_execute", capture_statement)
+    try:
+        summary = _service(
+            session_factory, connectors_by_provider={}
+        ).preview_discovery()
+    finally:
+        event.remove(bind, "before_cursor_execute", capture_statement)
+
+    assert summary.sources_considered == 2
+    assert statements
+    for statement in statements:
+        assert statement.lstrip().upper().startswith("SELECT"), statement
+
+
+def test_preview_preserves_existing_batch_and_single_source_behavior(
+    db_session, session_factory
+):
+    first = _seed_source(
+        db_session, provider="greenhouse", board_identifier="a-board"
+    )
+    second = _seed_source(
+        db_session, provider="greenhouse", board_identifier="b-board"
+    )
+    _seed_source(db_session, board_identifier="inactive", is_active=False)
+    db_session.commit()
+    svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+    )
+
+    preview = svc.preview_discovery()
+    batch = svc.discover_active_sources()
+    single = svc.discover_source(second.id)
+
+    assert preview.sources_considered == 3
+    assert preview.sources_eligible == 2
+    assert preview.sources_ineligible == 1
+    assert [r.source_id for r in batch.results] == [first.id, second.id]
+    assert all(r.status == "completed" for r in batch.results)
+    assert single.source_id == second.id
+    assert single.status == "completed"
+    assert single.run_id is not None
