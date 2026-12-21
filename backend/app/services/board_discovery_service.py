@@ -26,6 +26,14 @@ Boundaries honored here:
 - Read-only preview performs SELECT-only inspection of registered JobSource rows
   without acquiring or inspecting leases, creating runs, fetching, updating
   health, or otherwise writing.
+- Once a LeaseGrant is returned, the entire post-grant lifecycle is wrapped in
+  a BaseException-safe cleanup boundary. The original exception is preserved
+  and re-raised only after posting admission is closed, the heartbeat is
+  stopped and boundedly joined, a still-running DiscoveryRun is guarded into
+  run-only terminalization, and the exact grant is released only when
+  heartbeat termination is confirmed. Cleanup side effects are idempotent per
+  lifecycle and cleanup failures are recorded as safe tokens without replacing
+  the original exception.
 """
 
 from __future__ import annotations
@@ -91,6 +99,7 @@ _CLEANUP_FALLBACK_UPDATE_SKIPPED = "RunOnlyFallbackSkipped"
 _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE = "HeartbeatThreadAlive"
 _CLEANUP_RELEASE_LEASE_LOST = "LeaseReleaseLost"
 _CLEANUP_RELEASE_FAILED = "LeaseReleaseFailed"
+_CLEANUP_INTERRUPTED = "Interrupted"
 
 
 class DiscoverySourceNotFoundError(Exception):
@@ -135,6 +144,43 @@ class _SourceSnapshot:
     api_region: str
     board_identifier: str
     company_name: str
+
+
+class _DiscoveryLifecycleState:
+    """Per-source cleanup state for one acquired lease grant.
+
+    The state is local to a single ``_discover_one_source`` call. Every
+    cleanup side effect that must not repeat through nested handlers is
+    guarded here.
+    """
+
+    def __init__(self, snapshot: _SourceSnapshot, grant: LeaseGrant) -> None:
+        self.snapshot = snapshot
+        self.grant = grant
+        self.run_id: Optional[uuid.UUID] = None
+        self.heartbeat: Optional[SourceLeaseHeartbeat] = None
+        self.heartbeat_stop_join_attempted = False
+        self.heartbeat_stop_join_alive: Optional[bool] = None
+        self.release_attempted = False
+        self.release_completed = False
+        self.release_cleanup_error: Optional[str] = None
+        self.base_cleanup_entered = False
+        # Best-known discovery progress for BaseException cleanup. While a
+        # fetch or persistence call is in progress its outcome may be unknown
+        # (including an unobserved transaction commit), so the snapshot is
+        # explicitly marked incomplete rather than presenting exact counts.
+        self.fetched_count = 0
+        self.inserted_count = 0
+        self.updated_count = 0
+        self.skipped_count = 0
+        self.failed_count = 0
+        self.unattempted_count = 0
+        self.fetch_in_progress = False
+        self.persistence_in_progress = False
+        self.counts_complete = True
+        # True only after the connector returned a valid list, so interrupted
+        # cleanup does not misreport a successful provider fetch.
+        self.connector_succeeded = False
 
 
 @dataclass(frozen=True)
@@ -473,6 +519,8 @@ class BoardDiscoveryService:
         cleanup_failed: bool = False,
         cleanup_error: Optional[str] = None,
         finalization_failed: bool = False,
+        interrupted: bool = False,
+        counts_complete: Optional[bool] = None,
     ) -> dict[str, object]:
         metadata: dict[str, object] = {
             "provider": snapshot.ats_provider,
@@ -496,6 +544,10 @@ class BoardDiscoveryService:
             metadata["cleanup_error"] = cleanup_error
         if finalization_failed:
             metadata["finalization_failed"] = True
+        if interrupted:
+            metadata["interrupted"] = True
+        if counts_complete is not None:
+            metadata["counts_complete"] = bool(counts_complete)
         return metadata
 
     # -- per-source execution ---------------------------------------------
@@ -549,45 +601,88 @@ class BoardDiscoveryService:
         snapshot: _SourceSnapshot,
         batch_id: uuid.UUID,
     ) -> DiscoverySourceResult:
+        # The BaseException boundary starts before acquisition so there is no
+        # gap after a returned outcome is assigned. If acquire itself raises a
+        # BaseException after committing ownership but before returning a
+        # grant, ``outcome`` is still None: no grant is in hand, so cleanup
+        # cannot identify or release it and recovery relies on lease TTL
+        # expiry plus later reconciliation. No grant or run id is invented.
+        outcome = None
+        lifecycle: Optional[_DiscoveryLifecycleState] = None
         try:
-            outcome = self._lease_service.acquire(snapshot.source_id)
-        except Exception:
-            return self._make_result(
-                snapshot,
-                run_id=None,
-                status="failed",
-                error="AcquisitionFailed",
-            )
+            try:
+                outcome = self._lease_service.acquire(snapshot.source_id)
+            except Exception:
+                return self._make_result(
+                    snapshot,
+                    run_id=None,
+                    status="failed",
+                    error="AcquisitionFailed",
+                )
 
-        if outcome.status in _ACQUIRE_SKIPPED_ERRORS:
-            return self._make_result(
-                snapshot,
-                run_id=None,
-                status="skipped",
-                error=_ACQUIRE_SKIPPED_ERRORS[outcome.status],
-            )
+            if outcome.status in _ACQUIRE_SKIPPED_ERRORS:
+                return self._make_result(
+                    snapshot,
+                    run_id=None,
+                    status="skipped",
+                    error=_ACQUIRE_SKIPPED_ERRORS[outcome.status],
+                )
 
-        if outcome.status != "acquired" or outcome.grant is None:
-            error_token = _ACQUIRE_FAILED_ERRORS.get(
-                outcome.status, "AcquisitionFailed"
-            )
-            return self._make_result(
-                snapshot,
-                run_id=None,
-                status="failed",
-                error=error_token,
-            )
+            if outcome.status != "acquired" or outcome.grant is None:
+                error_token = _ACQUIRE_FAILED_ERRORS.get(
+                    outcome.status, "AcquisitionFailed"
+                )
+                return self._make_result(
+                    snapshot,
+                    run_id=None,
+                    status="failed",
+                    error=error_token,
+                )
 
-        grant = outcome.grant
-        if grant.source_id != snapshot.source_id:
-            # Defensive: never release or persist with a foreign-source grant.
-            return self._make_result(
-                snapshot,
-                run_id=None,
-                status="failed",
-                error="AcquisitionFailed",
-            )
+            grant = outcome.grant
+            if grant.source_id != snapshot.source_id:
+                # Defensive: never release or persist with a foreign-source grant.
+                return self._make_result(
+                    snapshot,
+                    run_id=None,
+                    status="failed",
+                    error="AcquisitionFailed",
+                )
 
+            lifecycle = _DiscoveryLifecycleState(snapshot, grant)
+            return self._run_leased_lifecycle(lifecycle, batch_id)
+        except BaseException as exc:
+            try:
+                if lifecycle is not None:
+                    self._cleanup_after_base_exception(lifecycle, exc)
+                elif (
+                    outcome is not None
+                    and outcome.status == "acquired"
+                    and outcome.grant is not None
+                    and outcome.grant.source_id == snapshot.source_id
+                ):
+                    # BaseException arrived after acquire returned a valid grant
+                    # but before the lifecycle state was created. No heartbeat
+                    # or run exists yet, so cleanup is exact-grant release only.
+                    pre_lifecycle = _DiscoveryLifecycleState(
+                        snapshot, outcome.grant
+                    )
+                    self._cleanup_after_base_exception(pre_lifecycle, exc)
+            except BaseException:
+                # Cleanup must never replace the original exception.
+                logger.warning(
+                    "Board discovery BaseException cleanup handler failed for source %s",
+                    snapshot.source_id,
+                )
+            raise
+
+    def _run_leased_lifecycle(
+        self,
+        lifecycle: _DiscoveryLifecycleState,
+        batch_id: uuid.UUID,
+    ) -> DiscoverySourceResult:
+        snapshot = lifecycle.snapshot
+        grant = lifecycle.grant
         heartbeat: Optional[SourceLeaseHeartbeat] = None
         run_id: Optional[uuid.UUID] = None
         try:
@@ -596,6 +691,7 @@ class BoardDiscoveryService:
                 # fetch with a mismatched identity; finalize as a failed
                 # SourceConfigurationChanged run without health updates.
                 run_id = self._create_running_run(snapshot.source_id, batch_id)
+                lifecycle.run_id = run_id
                 if run_id is None:
                     return self._apply_release(
                         grant,
@@ -606,6 +702,7 @@ class BoardDiscoveryService:
                             status="failed",
                             error="RunCreationFailed",
                         ),
+                        lifecycle=lifecycle,
                     )
                 result = self._finalize_terminal_fallback(
                     snapshot=snapshot,
@@ -623,9 +720,18 @@ class BoardDiscoveryService:
                     unattempted_count=0,
                     connector_succeeded=False,
                 )
-                return self._apply_release(grant, False, result)
+                return self._apply_release(
+                    grant, False, result, lifecycle=lifecycle
+                )
 
+            # If a BaseException escapes _create_running_run after its commit
+            # but before the run id reaches lifecycle.run_id (including before
+            # _create_running_run returns), lifecycle.run_id remains None.
+            # Cleanup must not invent a run id: it releases the exact grant if
+            # heartbeat-safe and leaves the committed run row ``running`` for
+            # future reconciliation.
             run_id = self._create_running_run(snapshot.source_id, batch_id)
+            lifecycle.run_id = run_id
             if run_id is None:
                 return self._apply_release(
                     grant,
@@ -636,11 +742,13 @@ class BoardDiscoveryService:
                         status="failed",
                         error="RunCreationFailed",
                     ),
+                    lifecycle=lifecycle,
                 )
 
             heartbeat = self._make_heartbeat(grant)
+            lifecycle.heartbeat = heartbeat
             if not heartbeat.start():
-                alive = heartbeat.stop_and_join()
+                alive = self._stop_and_join_heartbeat(lifecycle, heartbeat)
                 result = self._finalize_terminal_fallback(
                     snapshot=snapshot,
                     run_id=run_id,
@@ -659,19 +767,29 @@ class BoardDiscoveryService:
                         _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE if alive else None
                     ),
                 )
-                return self._apply_release(grant, alive, result)
+                return self._apply_release(
+                    grant, alive, result, lifecycle=lifecycle
+                )
 
             result, heartbeat_alive = self._run_leased_source(
-                snapshot, run_id, grant, heartbeat
+                snapshot, run_id, grant, heartbeat, lifecycle
             )
-            return self._apply_release(grant, heartbeat_alive, result)
+            return self._apply_release(
+                grant, heartbeat_alive, result, lifecycle=lifecycle
+            )
         except Exception as exc:
             heartbeat_alive = False
             if heartbeat is not None:
                 try:
-                    heartbeat_alive = heartbeat.stop_and_join()
+                    heartbeat_alive = self._stop_and_join_heartbeat(
+                        lifecycle, heartbeat
+                    )
                 except Exception:
-                    heartbeat_alive = heartbeat.is_alive()
+                    heartbeat_alive = (
+                        lifecycle.heartbeat_stop_join_alive
+                        if lifecycle.heartbeat_stop_join_alive is not None
+                        else heartbeat.is_alive()
+                    )
             reason = (
                 heartbeat.terminal_reason if heartbeat is not None else None
             )
@@ -713,7 +831,9 @@ class BoardDiscoveryService:
                     status="failed",
                     error=error_token,
                 )
-            return self._apply_release(grant, heartbeat_alive, result)
+            return self._apply_release(
+                grant, heartbeat_alive, result, lifecycle=lifecycle
+            )
 
     def _run_leased_source(
         self,
@@ -721,6 +841,7 @@ class BoardDiscoveryService:
         run_id: uuid.UUID,
         grant: LeaseGrant,
         heartbeat: SourceLeaseHeartbeat,
+        lifecycle: _DiscoveryLifecycleState,
     ) -> tuple[DiscoverySourceResult, bool]:
         config = ConnectorSourceConfig(
             ats_provider=snapshot.ats_provider,
@@ -729,15 +850,27 @@ class BoardDiscoveryService:
             api_region=snapshot.api_region,
         )
 
-        # Fetch outside any DB session.
+        # Fetch outside any DB session. Progress tracking distinguishes a
+        # known between-postings snapshot from a fetch or persistence call
+        # whose result (or commit) may still be unknown.
+        lifecycle.fetch_in_progress = True
+        lifecycle.counts_complete = False
         try:
             connector = self._ingestion.build_connector(
                 snapshot.ats_provider, snapshot.api_region
             )
             raw_postings = connector.fetch_postings(config)
+            if isinstance(raw_postings, list):
+                lifecycle.connector_succeeded = True
+                lifecycle.fetched_count = len(raw_postings)
+                lifecycle.unattempted_count = len(raw_postings)
             fetch_completed_at = self._clock()
         except Exception as exc:
-            alive = heartbeat.stop_and_join()
+            lifecycle.fetch_in_progress = False
+            lifecycle.fetched_count = 0
+            lifecycle.unattempted_count = 0
+            lifecycle.counts_complete = True
+            alive = self._stop_and_join_heartbeat(lifecycle, heartbeat)
             reason = heartbeat.terminal_reason
             if reason is not None or alive:
                 primary_error = reason.value if reason is not None else type(exc).__name__
@@ -778,8 +911,11 @@ class BoardDiscoveryService:
                 )
             return result, alive
 
+        lifecycle.fetch_in_progress = False
+        lifecycle.counts_complete = True
+
         if not isinstance(raw_postings, list):
-            alive = heartbeat.stop_and_join()
+            alive = self._stop_and_join_heartbeat(lifecycle, heartbeat)
             reason = heartbeat.terminal_reason
             if reason is not None or alive:
                 primary_error = (
@@ -823,18 +959,26 @@ class BoardDiscoveryService:
             return result, alive
 
         fetched = len(raw_postings)
-        inserted = updated = skipped = failed = 0
-        unattempted_count = 0
+        lifecycle.fetched_count = fetched
+        lifecycle.inserted_count = 0
+        lifecycle.updated_count = 0
+        lifecycle.skipped_count = 0
+        lifecycle.failed_count = 0
+        lifecycle.unattempted_count = fetched
         terminal_reason: Optional[TerminalFailureReason] = None
 
         for index, raw in enumerate(raw_postings):
+            lifecycle.unattempted_count = fetched - index
             if not heartbeat.try_admit_posting():
                 terminal_reason = (
                     heartbeat.terminal_reason
                     or TerminalFailureReason.HEARTBEAT_FAILED
                 )
-                unattempted_count = fetched - index
+                lifecycle.unattempted_count = fetched - index
                 break
+            lifecycle.persistence_in_progress = True
+            lifecycle.counts_complete = False
+            lifecycle.unattempted_count = fetched - index - 1
             try:
                 result = self._ingestion.persist_discovered_posting(
                     raw,
@@ -844,47 +988,74 @@ class BoardDiscoveryService:
                     discovered_at=fetch_completed_at,
                 )
             except SourceLeaseLostError:
-                failed += 1
+                lifecycle.failed_count += 1
                 terminal_reason = TerminalFailureReason.LEASE_LOST
-                unattempted_count = fetched - index - 1
+                lifecycle.unattempted_count = fetched - index - 1
+                lifecycle.persistence_in_progress = False
+                lifecycle.counts_complete = True
                 break
             except SourceLeaseValidationError:
-                failed += 1
+                lifecycle.failed_count += 1
                 terminal_reason = TerminalFailureReason.VALIDATION_FAILED
-                unattempted_count = fetched - index - 1
+                lifecycle.unattempted_count = fetched - index - 1
+                lifecycle.persistence_in_progress = False
+                lifecycle.counts_complete = True
                 break
             except SourceInactiveError:
-                failed += 1
+                lifecycle.failed_count += 1
                 terminal_reason = TerminalFailureReason.SOURCE_INACTIVE
-                unattempted_count = fetched - index - 1
+                lifecycle.unattempted_count = fetched - index - 1
+                lifecycle.persistence_in_progress = False
+                lifecycle.counts_complete = True
                 break
             except SourceConfigurationChangedError:
-                failed += 1
-                terminal_reason = TerminalFailureReason.SOURCE_CONFIGURATION_CHANGED
-                unattempted_count = fetched - index - 1
+                lifecycle.failed_count += 1
+                terminal_reason = (
+                    TerminalFailureReason.SOURCE_CONFIGURATION_CHANGED
+                )
+                lifecycle.unattempted_count = fetched - index - 1
+                lifecycle.persistence_in_progress = False
+                lifecycle.counts_complete = True
                 break
             except (
                 PostingNormalizationError,
                 PostingIdentityConflictError,
                 IngestionPersistenceError,
             ):
-                failed += 1
+                lifecycle.failed_count += 1
+                lifecycle.unattempted_count = fetched - index - 1
+                lifecycle.persistence_in_progress = False
+                lifecycle.counts_complete = True
                 continue
             except Exception:
-                failed += 1
+                lifecycle.failed_count += 1
+                lifecycle.unattempted_count = fetched - index - 1
+                lifecycle.persistence_in_progress = False
+                lifecycle.counts_complete = True
                 continue
 
+            # Progress bookkeeping while persistence_in_progress remains True
+            # and counts_complete remains False. If a BaseException interrupts
+            # any step below, cleanup keeps the snapshot marked incomplete.
             if result.disposition is PersistenceDisposition.INSERTED:
-                inserted += 1
+                lifecycle.inserted_count += 1
             elif result.disposition is PersistenceDisposition.UPDATED:
-                updated += 1
+                lifecycle.updated_count += 1
             elif result.disposition is PersistenceDisposition.SKIPPED:
-                skipped += 1
+                lifecycle.skipped_count += 1
+            lifecycle.unattempted_count = fetched - index - 1
+            lifecycle.persistence_in_progress = False
+            lifecycle.counts_complete = True
 
-        alive = heartbeat.stop_and_join()
+        alive = self._stop_and_join_heartbeat(lifecycle, heartbeat)
         terminal_reason = _stronger_terminal(
             terminal_reason, heartbeat.terminal_reason
         )
+        inserted = lifecycle.inserted_count
+        updated = lifecycle.updated_count
+        skipped = lifecycle.skipped_count
+        failed = lifecycle.failed_count
+        unattempted_count = lifecycle.unattempted_count
 
         if failed == 0:
             status = "completed"
@@ -950,6 +1121,8 @@ class BoardDiscoveryService:
         grant: LeaseGrant,
         heartbeat_alive: bool,
         result: DiscoverySourceResult,
+        *,
+        lifecycle: Optional[_DiscoveryLifecycleState] = None,
     ) -> DiscoverySourceResult:
         """Release the lease without ever overwriting the committed result."""
         if heartbeat_alive:
@@ -960,18 +1133,41 @@ class BoardDiscoveryService:
                     _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE,
                 ),
             )
+        if lifecycle is not None and lifecycle.release_attempted:
+            if lifecycle.release_completed:
+                return result
+            cleanup_token = (
+                lifecycle.release_cleanup_error or _CLEANUP_RELEASE_FAILED
+            )
+            return replace(
+                result,
+                cleanup_error=_merge_cleanup_error(
+                    result.cleanup_error, cleanup_token
+                ),
+            )
+        if lifecycle is not None:
+            lifecycle.release_attempted = True
         try:
             outcome = self._lease_service.release(grant)
         except Exception:
+            if lifecycle is not None:
+                lifecycle.release_cleanup_error = _CLEANUP_RELEASE_FAILED
             return replace(
                 result,
                 cleanup_error=_merge_cleanup_error(
                     result.cleanup_error, _CLEANUP_RELEASE_FAILED
                 ),
             )
+        except BaseException:
+            if lifecycle is not None:
+                lifecycle.release_cleanup_error = _CLEANUP_RELEASE_FAILED
+            raise
 
         status = getattr(outcome, "status", None)
         if status == "released":
+            if lifecycle is not None:
+                lifecycle.release_completed = True
+                lifecycle.release_cleanup_error = None
             return result
         if status == "lease_lost":
             cleanup_token = _CLEANUP_RELEASE_LEASE_LOST
@@ -979,12 +1175,220 @@ class BoardDiscoveryService:
             cleanup_token = _CLEANUP_RELEASE_FAILED
         else:
             cleanup_token = _CLEANUP_RELEASE_FAILED
+        if lifecycle is not None:
+            lifecycle.release_cleanup_error = cleanup_token
         return replace(
             result,
             cleanup_error=_merge_cleanup_error(
                 result.cleanup_error, cleanup_token
             ),
         )
+
+    # -- BaseException lifecycle cleanup ----------------------------------
+
+    def _probe_heartbeat_alive(
+        self,
+        lifecycle: _DiscoveryLifecycleState,
+        heartbeat: SourceLeaseHeartbeat,
+    ) -> bool:
+        if lifecycle.heartbeat_stop_join_alive is not None:
+            return lifecycle.heartbeat_stop_join_alive
+        try:
+            alive = bool(heartbeat.is_alive())
+        except BaseException:
+            # Fail closed: if liveness cannot be established, never release.
+            alive = True
+        lifecycle.heartbeat_stop_join_alive = alive
+        return alive
+
+    def _stop_and_join_heartbeat(
+        self,
+        lifecycle: _DiscoveryLifecycleState,
+        heartbeat: SourceLeaseHeartbeat,
+    ) -> bool:
+        """Invoke stop_and_join at most once for this lifecycle.
+
+        ``SourceLeaseHeartbeat.stop`` is itself idempotent. If
+        ``stop_and_join`` raises before returning (including but not limited to
+        a BaseException), admission is still closed via ``stop()`` and the
+        exception is re-raised; any later cleanup re-entry observes the stored
+        liveness instead of issuing a second stop/join.
+        """
+        if lifecycle.heartbeat_stop_join_attempted:
+            return self._probe_heartbeat_alive(lifecycle, heartbeat)
+        lifecycle.heartbeat_stop_join_attempted = True
+        try:
+            alive = bool(heartbeat.stop_and_join())
+        except BaseException:
+            try:
+                heartbeat.stop()
+            except BaseException:
+                pass
+            try:
+                lifecycle.heartbeat_stop_join_alive = bool(heartbeat.is_alive())
+            except BaseException:
+                lifecycle.heartbeat_stop_join_alive = None
+            raise
+        lifecycle.heartbeat_stop_join_alive = alive
+        return alive
+
+    def _finalize_interrupted_run(
+        self,
+        lifecycle: _DiscoveryLifecycleState,
+        *,
+        cleanup_failed: bool = False,
+        cleanup_error: Optional[str] = None,
+    ) -> tuple[bool, Optional[str]]:
+        """Guard-run-only terminalization with a safe interruption token."""
+        run_id = lifecycle.run_id
+        if run_id is None:
+            return False, _CLEANUP_FALLBACK_UPDATE_SKIPPED
+        snapshot = lifecycle.snapshot
+        counts_complete = bool(
+            lifecycle.counts_complete
+            and not lifecycle.fetch_in_progress
+            and not lifecycle.persistence_in_progress
+        )
+        metadata = self._build_metadata(
+            snapshot,
+            connector_succeeded=lifecycle.connector_succeeded,
+            fencing_version=lifecycle.grant.fencing_version,
+            unattempted_count=lifecycle.unattempted_count,
+            terminal_failure=None,
+            cleanup_failed=cleanup_failed,
+            cleanup_error=cleanup_error,
+            interrupted=True,
+            counts_complete=counts_complete,
+        )
+        return self._finalize_run_only(
+            snapshot=snapshot,
+            run_id=run_id,
+            finished_at=self._clock(),
+            fetched=lifecycle.fetched_count,
+            inserted=lifecycle.inserted_count,
+            updated=lifecycle.updated_count,
+            skipped=lifecycle.skipped_count,
+            failed=lifecycle.failed_count,
+            error_message=_CLEANUP_INTERRUPTED,
+            execution_metadata=metadata,
+        )
+
+    def _cleanup_after_base_exception(
+        self,
+        lifecycle: _DiscoveryLifecycleState,
+        exc: BaseException,
+    ) -> None:
+        """Idempotent cleanup for a propagating BaseException.
+
+        Never raises and never overwrites the original exception. The
+        heartbeat is stopped/joined before any release; run-only
+        terminalization never touches JobSource health and is guarded by
+        ``id + status == 'running'``, so an already-terminal run is preserved.
+        """
+        if lifecycle.base_cleanup_entered:
+            return
+        lifecycle.base_cleanup_entered = True
+        issues: list[str] = []
+
+        heartbeat = lifecycle.heartbeat
+        heartbeat_alive = False
+        if heartbeat is not None:
+            try:
+                heartbeat_alive = self._stop_and_join_heartbeat(
+                    lifecycle, heartbeat
+                )
+            except BaseException:
+                heartbeat_alive = self._probe_heartbeat_alive(
+                    lifecycle, heartbeat
+                )
+
+        if lifecycle.run_id is not None:
+            try:
+                ok, run_cleanup_token = self._finalize_interrupted_run(
+                    lifecycle,
+                    cleanup_failed=heartbeat_alive,
+                    cleanup_error=(
+                        _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE
+                        if heartbeat_alive
+                        else None
+                    ),
+                )
+            except BaseException:
+                ok = False
+                run_cleanup_token = _CLEANUP_FALLBACK_UPDATE_FAILED
+            if not ok and run_cleanup_token != _CLEANUP_FALLBACK_UPDATE_SKIPPED:
+                issues.append(
+                    run_cleanup_token or _CLEANUP_FALLBACK_UPDATE_FAILED
+                )
+
+        if heartbeat_alive:
+            issues.append(_CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE)
+        elif lifecycle.release_attempted:
+            if lifecycle.release_cleanup_error is not None:
+                issues.append(lifecycle.release_cleanup_error)
+            elif not lifecycle.release_completed:
+                issues.append(_CLEANUP_RELEASE_FAILED)
+        else:
+            lifecycle.release_attempted = True
+            try:
+                outcome = self._lease_service.release(lifecycle.grant)
+                status = getattr(outcome, "status", None)
+            except BaseException:
+                lifecycle.release_cleanup_error = _CLEANUP_RELEASE_FAILED
+                issues.append(_CLEANUP_RELEASE_FAILED)
+            else:
+                if status == "released":
+                    lifecycle.release_completed = True
+                    lifecycle.release_cleanup_error = None
+                elif status == "lease_lost":
+                    lifecycle.release_cleanup_error = (
+                        _CLEANUP_RELEASE_LEASE_LOST
+                    )
+                    issues.append(_CLEANUP_RELEASE_LEASE_LOST)
+                else:
+                    lifecycle.release_cleanup_error = _CLEANUP_RELEASE_FAILED
+                    issues.append(_CLEANUP_RELEASE_FAILED)
+
+        if issues:
+            self._record_base_exception_cleanup(lifecycle, exc, issues)
+
+    def _record_base_exception_cleanup(
+        self,
+        lifecycle: _DiscoveryLifecycleState,
+        exc: BaseException,
+        issues: list[str],
+    ) -> None:
+        ordered_issues: list[str] = []
+        for issue in issues:
+            if issue and issue not in ordered_issues:
+                ordered_issues.append(issue)
+        if not ordered_issues:
+            return
+        cleanup_error = "; ".join(ordered_issues)
+        run_suffix = (
+            f" run {lifecycle.run_id}" if lifecycle.run_id is not None else ""
+        )
+        logger.warning(
+            "Board discovery BaseException cleanup incomplete for source %s%s: %s",
+            lifecycle.snapshot.source_id,
+            run_suffix,
+            cleanup_error,
+        )
+        run_id_part = (
+            f", run_id={lifecycle.run_id}"
+            if lifecycle.run_id is not None
+            else ""
+        )
+        try:
+            add_note = getattr(exc, "add_note", None)
+            if callable(add_note):
+                add_note(
+                    "Board discovery BaseException cleanup incomplete "
+                    f"(source_id={lifecycle.snapshot.source_id}{run_id_part}): "
+                    f"cleanup_error={cleanup_error}"
+                )
+        except BaseException:
+            pass
 
     # -- run lifecycle -----------------------------------------------------
 
