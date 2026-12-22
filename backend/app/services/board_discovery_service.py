@@ -834,7 +834,11 @@ class BoardDiscoveryService:
                 # fetch with a mismatched identity; finalize as a failed
                 # SourceConfigurationChanged run without health updates.
                 lifecycle.run_creation_in_progress = True
-                run_id = self._create_running_run(snapshot.source_id, batch_id)
+                run_id = self._create_running_run(
+                    snapshot.source_id,
+                    batch_id,
+                    fencing_version=grant.fencing_version,
+                )
                 lifecycle.run_id = run_id
                 lifecycle.run_creation_in_progress = False
                 if run_id is None:
@@ -877,7 +881,11 @@ class BoardDiscoveryService:
             # grant only after heartbeat safety is confirmed, and leaves the
             # committed run row ``running`` for future reconciliation.
             lifecycle.run_creation_in_progress = True
-            run_id = self._create_running_run(snapshot.source_id, batch_id)
+            run_id = self._create_running_run(
+                snapshot.source_id,
+                batch_id,
+                fencing_version=grant.fencing_version,
+            )
             lifecycle.run_id = run_id
             lifecycle.run_creation_in_progress = False
             if run_id is None:
@@ -1680,7 +1688,11 @@ class BoardDiscoveryService:
     # -- run lifecycle -----------------------------------------------------
 
     def _create_running_run(
-        self, source_id: uuid.UUID, batch_id: uuid.UUID
+        self,
+        source_id: uuid.UUID,
+        batch_id: uuid.UUID,
+        *,
+        fencing_version: int,
     ) -> Optional[uuid.UUID]:
         # Session acquisition is inside the try block so a session-factory
         # failure cannot escape the failure-handling contract.
@@ -1693,7 +1705,12 @@ class BoardDiscoveryService:
                     source_id=source_id,
                     status="running",
                     started_at=self._clock(),
-                    execution_metadata={},
+                    # Persist the lease generation in the same transaction as
+                    # the running row. If the commit succeeds but the run id
+                    # never reaches the caller, reconciliation can still
+                    # distinguish this execution from a later successor.
+                    # Lease tokens are deliberately never persisted.
+                    execution_metadata={"fencing_version": int(fencing_version)},
                 )
                 session.add(run)
                 session.flush()

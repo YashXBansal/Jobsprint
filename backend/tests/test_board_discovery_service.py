@@ -526,6 +526,9 @@ def test_discovery_run_created_and_finalized(db_session, session_factory):
     assert run.inserted_count == 1
     assert run.started_at is not None
     assert run.finished_at is not None
+    # The lease generation must be durable at run creation, not only at
+    # finalization, so ambiguous commit-before-return runs remain reconcilable.
+    assert run.execution_metadata["fencing_version"] == 1
 
 
 def test_empty_board_completes_successfully(db_session, session_factory):
@@ -675,7 +678,7 @@ def test_run_creation_failure_returns_run_id_none(db_session, session_factory):
     )
 
     class _FailCreateService(BoardDiscoveryService):
-        def _create_running_run(self, source_id, batch_id):
+        def _create_running_run(self, source_id, batch_id, *, fencing_version):
             return None
 
     svc = _FailCreateService(

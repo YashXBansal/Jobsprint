@@ -422,8 +422,10 @@ def test_base_exception_after_run_commit_before_id_return_leaves_run_for_reconci
     original = base_exception_type("post-run-commit interrupt")
     real_create = board._create_running_run
 
-    def create_then_interrupt(source_id_arg, batch_id_arg):
-        real_create(source_id_arg, batch_id_arg)
+    def create_then_interrupt(source_id_arg, batch_id_arg, *, fencing_version):
+        real_create(
+            source_id_arg, batch_id_arg, fencing_version=fencing_version
+        )
         # The run row committed, but its id never reached the caller. Cleanup
         # must not invent a run id; the row stays running for reconciliation.
         raise original
@@ -443,7 +445,7 @@ def test_base_exception_after_run_commit_before_id_return_leaves_run_for_reconci
     assert run.status == "running"
     assert run.error_message is None
     assert run.finished_at is None
-    assert run.execution_metadata == {}
+    assert run.execution_metadata["fencing_version"] == acquired[0].fencing_version
     assert _alive_heartbeat_names() == []
     _assert_lease_unowned(db_session, source_id)
     _assert_source_health_untouched(db_session, source_id)

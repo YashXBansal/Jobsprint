@@ -313,8 +313,10 @@ def test_interrupt_during_run_creation_records_unknown_and_leaves_running_row(
     real_create = board._create_running_run
     create_calls: list[object] = []
 
-    def create_then_interrupt(for_source_id, batch_id):
-        run_id = real_create(for_source_id, batch_id)
+    def create_then_interrupt(for_source_id, batch_id, *, fencing_version):
+        run_id = real_create(
+            for_source_id, batch_id, fencing_version=fencing_version
+        )
         create_calls.append(run_id)
         assert run_id is not None
         raise original
