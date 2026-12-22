@@ -34,6 +34,13 @@ Boundaries honored here:
   heartbeat termination is confirmed. Cleanup side effects are idempotent per
   lifecycle and cleanup failures are recorded as safe tokens without replacing
   the original exception.
+- Every BaseException that escapes a discovery call also publishes a
+  machine-readable ``DiscoveryCleanupDisposition`` describing whether it is
+  safe for a caller that owns the shared SQLAlchemy engine to dispose it. The
+  disposition is attached to the propagating exception as
+  ``discovery_cleanup_disposition`` and retained on the service as
+  ``last_cleanup_disposition``. Callers must never infer this state from
+  exception text or notes.
 """
 
 from __future__ import annotations
@@ -42,6 +49,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Callable, Optional
 import logging
+import threading
 import uuid
 
 from sqlalchemy import select, update
@@ -101,6 +109,19 @@ _CLEANUP_RELEASE_LEASE_LOST = "LeaseReleaseLost"
 _CLEANUP_RELEASE_FAILED = "LeaseReleaseFailed"
 _CLEANUP_INTERRUPTED = "Interrupted"
 
+# Machine-readable BaseException cleanup disposition. Only
+# ``CLEANUP_STATE_SAFE_TO_DISPOSE`` permits a caller that owns the shared
+# SQLAlchemy engine to dispose it; the other two states must fail closed.
+CLEANUP_STATE_SAFE_TO_DISPOSE = "safe_to_dispose"
+CLEANUP_STATE_DISPOSAL_BLOCKED = "disposal_blocked"
+CLEANUP_STATE_UNKNOWN = "unknown"
+CLEANUP_DISPOSITION_ATTRIBUTE = "discovery_cleanup_disposition"
+
+# Sanitized cleanup issue tokens. They are fixed text, never derived from
+# exception messages or notes.
+CLEANUP_ISSUE_ACQUISITION_OUTCOME_UNKNOWN = "LeaseAcquisitionOutcomeUnknown"
+CLEANUP_ISSUE_RUN_CREATION_OUTCOME_UNKNOWN = "DiscoveryRunCreationOutcomeUnknown"
+
 
 class DiscoverySourceNotFoundError(Exception):
     """Raised when no JobSource exists for the requested source id."""
@@ -146,6 +167,51 @@ class _SourceSnapshot:
     company_name: str
 
 
+@dataclass(frozen=True)
+class DiscoveryCleanupDisposition:
+    """Machine-readable outcome of the BaseException cleanup boundary.
+
+    ``state`` is the only field that governs resource disposal:
+
+    - ``safe_to_dispose``: every heartbeat owned by this service is confirmed
+      stopped (or none was ever started), so a caller may dispose the shared
+      engine.
+    - ``disposal_blocked``: a heartbeat may still be running, so the engine
+      must not be disposed.
+    - ``unknown``: cleanup could not establish heartbeat safety; callers must
+      fail closed and must not dispose the engine.
+
+    ``issues`` carries only fixed cleanup tokens, never exception text or
+    exception notes. ``service_heartbeats_alive`` is ``None`` when liveness
+    could not be established at all.
+    """
+
+    state: str
+    heartbeat_started: bool
+    heartbeat_alive: Optional[bool]
+    service_heartbeats_alive: Optional[bool]
+    release_attempted: bool
+    release_completed: bool
+    issues: tuple[str, ...] = ()
+    source_id: Optional[uuid.UUID] = None
+    run_id: Optional[uuid.UUID] = None
+
+    @property
+    def safe_to_dispose(self) -> bool:
+        """True only when no heartbeat owned by the service may still run."""
+        return self.state == CLEANUP_STATE_SAFE_TO_DISPOSE
+
+    @property
+    def disposal_blocked(self) -> bool:
+        """True only when a heartbeat is known to be alive or unconfirmed."""
+        return self.state == CLEANUP_STATE_DISPOSAL_BLOCKED
+
+    @property
+    def clean_shutdown(self) -> bool:
+        """True only when disposal is safe and no cleanup issue was reported."""
+        return self.safe_to_dispose and not self.issues
+
+
 class _DiscoveryLifecycleState:
     """Per-source cleanup state for one acquired lease grant.
 
@@ -158,6 +224,11 @@ class _DiscoveryLifecycleState:
         self.snapshot = snapshot
         self.grant = grant
         self.run_id: Optional[uuid.UUID] = None
+        # True only while _create_running_run may have committed a running row
+        # without its id having reached lifecycle.run_id. If interrupted in
+        # that window, cleanup records an unknown-outcome token, never invents
+        # a run id, and leaves the row for future reconciliation.
+        self.run_creation_in_progress = False
         self.heartbeat: Optional[SourceLeaseHeartbeat] = None
         self.heartbeat_stop_join_attempted = False
         self.heartbeat_stop_join_alive: Optional[bool] = None
@@ -165,6 +236,7 @@ class _DiscoveryLifecycleState:
         self.release_completed = False
         self.release_cleanup_error: Optional[str] = None
         self.base_cleanup_entered = False
+        self.cleanup_disposition: Optional[DiscoveryCleanupDisposition] = None
         # Best-known discovery progress for BaseException cleanup. While a
         # fetch or persistence call is in progress its outcome may be unknown
         # (including an unobserved transaction commit), so the snapshot is
@@ -347,8 +419,38 @@ class BoardDiscoveryService:
         self._heartbeat_interval_seconds = interval
         self._cleanup_margin_seconds = margin
         self._heartbeat_join_timeout_seconds = max_renewal_operation_seconds + margin
+        # Heartbeats created by this service. The registry exists so BaseException
+        # cleanup can answer "is any heartbeat owned by this service still
+        # running?" across sources, including between batch iterations, without
+        # inferring anything from exception text.
+        self._heartbeat_lock = threading.Lock()
+        self._live_heartbeats: set[SourceLeaseHeartbeat] = set()
+        self._last_cleanup_disposition: Optional[DiscoveryCleanupDisposition] = None
 
     # -- public entry points -----------------------------------------------
+
+    @property
+    def last_cleanup_disposition(self) -> Optional[DiscoveryCleanupDisposition]:
+        """Most recent BaseException cleanup disposition, or ``None``."""
+        return self._last_cleanup_disposition
+
+    def has_live_heartbeats(self) -> bool:
+        """Return True if a heartbeat owned by this service may still run.
+
+        Read-only and fail-closed for operational liveness errors: if liveness
+        cannot be established the answer is ``True`` so callers never dispose
+        shared resources under a live heartbeat. A propagating shutdown signal
+        (``GracefulShutdown`` / ``KeyboardInterrupt``) is never converted into
+        an ordinary ``True`` liveness result; it is re-raised unchanged.
+        """
+        try:
+            with self._heartbeat_lock:
+                return any(
+                    heartbeat.is_alive()
+                    for heartbeat in self._live_heartbeats
+                )
+        except Exception:
+            return True
 
     def discover_source(self, source_id: uuid.UUID) -> DiscoverySourceResult:
         if not isinstance(source_id, uuid.UUID):
@@ -588,13 +690,34 @@ class BoardDiscoveryService:
         )
 
     def _make_heartbeat(self, grant: LeaseGrant) -> SourceLeaseHeartbeat:
-        return SourceLeaseHeartbeat(
+        heartbeat = SourceLeaseHeartbeat(
             self._lease_service,
             grant,
             interval_seconds=self._heartbeat_interval_seconds,
             join_timeout_seconds=self._heartbeat_join_timeout_seconds,
             thread_name=f"jobsprint-lease-heartbeat-{grant.source_id}",
         )
+        # Registration must succeed before the heartbeat can be started. Any
+        # operational failure or shutdown signal propagates so an unregistered
+        # heartbeat can never be started silently.
+        with self._heartbeat_lock:
+            self._live_heartbeats.add(heartbeat)
+        return heartbeat
+
+    def _forget_heartbeat(self, heartbeat: SourceLeaseHeartbeat) -> None:
+        """Drop a heartbeat whose termination has been confirmed."""
+        try:
+            with self._heartbeat_lock:
+                self._live_heartbeats.discard(heartbeat)
+        except Exception:
+            # Operational registry cleanup failure is not silent. The
+            # heartbeat was already confirmed stopped, so has_live_heartbeats
+            # still observes it as not alive; a shutdown signal (BaseException)
+            # is not caught here and propagates unchanged.
+            logger.warning(
+                "Could not remove a stopped discovery lease heartbeat from the "
+                "service registry."
+            )
 
     def _discover_one_source(
         self,
@@ -609,8 +732,10 @@ class BoardDiscoveryService:
         # expiry plus later reconciliation. No grant or run id is invented.
         outcome = None
         lifecycle: Optional[_DiscoveryLifecycleState] = None
+        acquisition_attempted = False
         try:
             try:
+                acquisition_attempted = True
                 outcome = self._lease_service.acquire(snapshot.source_id)
             except Exception:
                 return self._make_result(
@@ -668,11 +793,29 @@ class BoardDiscoveryService:
                         snapshot, outcome.grant
                     )
                     self._cleanup_after_base_exception(pre_lifecycle, exc)
+                else:
+                    # No grant is in hand. If acquisition was interrupted
+                    # before it returned, ownership may have been committed
+                    # without the grant becoming visible: record the sanitized
+                    # unknown-outcome token (state stays safe_to_dispose when
+                    # no heartbeat is alive) and never invent a grant or run.
+                    acquisition_issues: tuple[str, ...] = ()
+                    if acquisition_attempted and outcome is None:
+                        acquisition_issues = (
+                            CLEANUP_ISSUE_ACQUISITION_OUTCOME_UNKNOWN,
+                        )
+                    self._publish_unstarted_cleanup_disposition(
+                        snapshot, exc, issues=acquisition_issues
+                    )
             except BaseException:
-                # Cleanup must never replace the original exception.
+                # Cleanup must never replace the original exception, and the
+                # caller must never receive an optimistic disposition.
                 logger.warning(
                     "Board discovery BaseException cleanup handler failed for source %s",
                     snapshot.source_id,
+                )
+                self._publish_unknown_cleanup_disposition(
+                    snapshot.source_id, exc
                 )
             raise
 
@@ -690,8 +833,10 @@ class BoardDiscoveryService:
                 # The original selection snapshot is authoritative. Do not
                 # fetch with a mismatched identity; finalize as a failed
                 # SourceConfigurationChanged run without health updates.
+                lifecycle.run_creation_in_progress = True
                 run_id = self._create_running_run(snapshot.source_id, batch_id)
                 lifecycle.run_id = run_id
+                lifecycle.run_creation_in_progress = False
                 if run_id is None:
                     return self._apply_release(
                         grant,
@@ -726,12 +871,15 @@ class BoardDiscoveryService:
 
             # If a BaseException escapes _create_running_run after its commit
             # but before the run id reaches lifecycle.run_id (including before
-            # _create_running_run returns), lifecycle.run_id remains None.
-            # Cleanup must not invent a run id: it releases the exact grant if
-            # heartbeat-safe and leaves the committed run row ``running`` for
-            # future reconciliation.
+            # _create_running_run returns), lifecycle.run_id remains None and
+            # run_creation_in_progress stays True. Cleanup records the
+            # unknown-outcome token, never invents a run id, releases the exact
+            # grant only after heartbeat safety is confirmed, and leaves the
+            # committed run row ``running`` for future reconciliation.
+            lifecycle.run_creation_in_progress = True
             run_id = self._create_running_run(snapshot.source_id, batch_id)
             lifecycle.run_id = run_id
+            lifecycle.run_creation_in_progress = False
             if run_id is None:
                 return self._apply_release(
                     grant,
@@ -1195,8 +1343,9 @@ class BoardDiscoveryService:
             return lifecycle.heartbeat_stop_join_alive
         try:
             alive = bool(heartbeat.is_alive())
-        except BaseException:
-            # Fail closed: if liveness cannot be established, never release.
+        except Exception:
+            # Fail closed on operational liveness failures: if liveness cannot
+            # be established, never release. A shutdown signal propagates.
             alive = True
         lifecycle.heartbeat_stop_join_alive = alive
         return alive
@@ -1228,8 +1377,12 @@ class BoardDiscoveryService:
                 lifecycle.heartbeat_stop_join_alive = bool(heartbeat.is_alive())
             except BaseException:
                 lifecycle.heartbeat_stop_join_alive = None
+            if lifecycle.heartbeat_stop_join_alive is False:
+                self._forget_heartbeat(heartbeat)
             raise
         lifecycle.heartbeat_stop_join_alive = alive
+        if not alive:
+            self._forget_heartbeat(heartbeat)
         return alive
 
     def _finalize_interrupted_run(
@@ -1286,6 +1439,13 @@ class BoardDiscoveryService:
         ``id + status == 'running'``, so an already-terminal run is preserved.
         """
         if lifecycle.base_cleanup_entered:
+            # Cleanup already ran (or is still running) for this lifecycle.
+            # Re-attach a completed disposition to the newly propagating
+            # exception without repeating any cleanup side effect; an
+            # in-flight cleanup has none yet and therefore stays fail-closed.
+            existing = lifecycle.cleanup_disposition
+            if existing is not None:
+                self._attach_cleanup_disposition(exc, existing)
             return
         lifecycle.base_cleanup_entered = True
         issues: list[str] = []
@@ -1320,6 +1480,11 @@ class BoardDiscoveryService:
                 issues.append(
                     run_cleanup_token or _CLEANUP_FALLBACK_UPDATE_FAILED
                 )
+        elif lifecycle.run_creation_in_progress:
+            # Run creation was interrupted before any id returned. A running
+            # row may already be committed; leave it for reconciliation and
+            # never present this shutdown as clean.
+            issues.append(CLEANUP_ISSUE_RUN_CREATION_OUTCOME_UNKNOWN)
 
         if heartbeat_alive:
             issues.append(_CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE)
@@ -1351,6 +1516,128 @@ class BoardDiscoveryService:
 
         if issues:
             self._record_base_exception_cleanup(lifecycle, exc, issues)
+
+        disposition = self._build_cleanup_disposition(
+            lifecycle,
+            heartbeat_alive=heartbeat_alive,
+            issues=issues,
+        )
+        lifecycle.cleanup_disposition = disposition
+        self._last_cleanup_disposition = disposition
+        self._attach_cleanup_disposition(exc, disposition)
+
+    def _build_cleanup_disposition(
+        self,
+        lifecycle: _DiscoveryLifecycleState,
+        *,
+        heartbeat_alive: bool,
+        issues: list[str],
+    ) -> DiscoveryCleanupDisposition:
+        """Translate cleanup state into a machine-readable disposition.
+
+        The service-wide heartbeat registry is authoritative: a heartbeat that
+        is confirmed stopped is removed from it, and any registry inspection
+        failure reports a live heartbeat. ``state`` therefore never claims
+        ``safe_to_dispose`` while a heartbeat owned by this service may run.
+        """
+        heartbeat = lifecycle.heartbeat
+        service_alive = self.has_live_heartbeats()
+        if service_alive:
+            state = CLEANUP_STATE_DISPOSAL_BLOCKED
+        elif heartbeat is None or heartbeat_alive is False:
+            state = CLEANUP_STATE_SAFE_TO_DISPOSE
+        else:
+            state = CLEANUP_STATE_UNKNOWN
+        ordered_issues = tuple(
+            dict.fromkeys(issue for issue in issues if issue)
+        )
+        return DiscoveryCleanupDisposition(
+            state=state,
+            heartbeat_started=heartbeat is not None,
+            heartbeat_alive=(
+                bool(heartbeat_alive) if heartbeat is not None else False
+            ),
+            service_heartbeats_alive=service_alive,
+            release_attempted=lifecycle.release_attempted,
+            release_completed=lifecycle.release_completed,
+            issues=ordered_issues,
+            source_id=lifecycle.snapshot.source_id,
+            run_id=lifecycle.run_id,
+        )
+
+    def _attach_cleanup_disposition(
+        self,
+        exc: BaseException,
+        disposition: DiscoveryCleanupDisposition,
+    ) -> None:
+        """Attach the disposition to a propagating exception, never replacing it."""
+        try:
+            setattr(exc, CLEANUP_DISPOSITION_ATTRIBUTE, disposition)
+        except BaseException:
+            logger.warning(
+                "Could not attach discovery cleanup disposition for source %s",
+                disposition.source_id,
+            )
+
+    def _publish_unstarted_cleanup_disposition(
+        self,
+        snapshot: _SourceSnapshot,
+        exc: BaseException,
+        *,
+        issues: tuple[str, ...] = (),
+    ) -> None:
+        """Publish a disposition when no lease grant was ever in hand.
+
+        No heartbeat, run, or grant was created for this source, so the only
+        remaining hazard is a heartbeat owned by this service from an earlier
+        batch source. Fixed issue tokens may still record ambiguous acquisition
+        or other cleanup outcomes without changing disposal state.
+        """
+        service_alive = self.has_live_heartbeats()
+        ordered_issues = tuple(
+            dict.fromkeys(issue for issue in issues if issue)
+        )
+        disposition = DiscoveryCleanupDisposition(
+            state=(
+                CLEANUP_STATE_DISPOSAL_BLOCKED
+                if service_alive
+                else CLEANUP_STATE_SAFE_TO_DISPOSE
+            ),
+            heartbeat_started=False,
+            heartbeat_alive=False,
+            service_heartbeats_alive=service_alive,
+            release_attempted=False,
+            release_completed=False,
+            issues=ordered_issues,
+            source_id=snapshot.source_id,
+        )
+        self._last_cleanup_disposition = disposition
+        self._attach_cleanup_disposition(exc, disposition)
+
+    def _publish_unknown_cleanup_disposition(
+        self,
+        source_id: uuid.UUID,
+        exc: BaseException,
+    ) -> None:
+        """Fail closed when cleanup itself could not complete."""
+        try:
+            disposition = DiscoveryCleanupDisposition(
+                state=CLEANUP_STATE_UNKNOWN,
+                heartbeat_started=False,
+                heartbeat_alive=None,
+                service_heartbeats_alive=None,
+                release_attempted=False,
+                release_completed=False,
+                source_id=source_id,
+            )
+            self._last_cleanup_disposition = disposition
+            self._attach_cleanup_disposition(exc, disposition)
+        except BaseException:
+            logger.warning(
+                "Could not publish an unknown discovery cleanup disposition "
+                "for source %s",
+                source_id,
+            )
 
     def _record_base_exception_cleanup(
         self,

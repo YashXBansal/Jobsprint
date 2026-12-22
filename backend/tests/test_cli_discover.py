@@ -9,7 +9,11 @@ engine is disposed exactly once on every executed path.
 
 from __future__ import annotations
 
+import importlib
 import io
+import signal
+import sys
+import threading
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
@@ -19,8 +23,12 @@ from typing import Any, Optional
 import pytest
 
 from app.cli import discover
+from app.services import board_discovery_service
 from app.services.board_discovery_service import (
     BoardDiscoverySummary,
+    CLEANUP_ISSUE_ACQUISITION_OUTCOME_UNKNOWN,
+    CLEANUP_ISSUE_RUN_CREATION_OUTCOME_UNKNOWN,
+    DiscoveryCleanupDisposition,
     DiscoveryPreviewSummary,
     DiscoverySourceNotFoundError,
     DiscoverySourceResult,
@@ -91,6 +99,8 @@ class _FakeDiscoveryService:
         batch_error: Optional[BaseException] = None,
         preview_summary: Optional[DiscoveryPreviewSummary] = None,
         preview_error: Optional[BaseException] = None,
+        live_heartbeats: bool = False,
+        liveness_error: Optional[BaseException] = None,
     ) -> None:
         self._source_result = source_result
         self._source_error = source_error
@@ -98,7 +108,16 @@ class _FakeDiscoveryService:
         self._batch_error = batch_error
         self._preview_summary = preview_summary
         self._preview_error = preview_error
+        self._live_heartbeats = live_heartbeats
+        self._liveness_error = liveness_error
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.liveness_calls = 0
+
+    def has_live_heartbeats(self) -> bool:
+        self.liveness_calls += 1
+        if self._liveness_error is not None:
+            raise self._liveness_error
+        return self._live_heartbeats
 
     def discover_source(self, source_id: uuid.UUID) -> DiscoverySourceResult:
         self.calls.append(("discover_source", (source_id,), {}))
@@ -1041,10 +1060,210 @@ def test_engine_disposal_failure_does_not_mask_primary_unexpected_error(
     assert "secret-dispose-detail" not in stderr
 
 
-def test_keyboard_interrupt_returns_130_and_disposes_engine_once(
+def test_keyboard_interrupt_without_disposition_returns_130_and_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service = _FakeDiscoveryService(source_error=KeyboardInterrupt())
+    service = _FakeDiscoveryService(
+        source_error=KeyboardInterrupt("secret-interrupt-detail")
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert env.engine.dispose_calls == 0
+    assert service.calls == [("discover_source", (SOURCE_ID,), {})]
+    assert stdout == ""
+    assert "could not be confirmed" in stderr
+    assert "not disposed" in stderr
+    assert "secret-interrupt-detail" not in stderr
+
+
+# ---------------------------------------------------------------------------
+# Graceful SIGINT/SIGTERM shutdown
+# ---------------------------------------------------------------------------
+
+
+class _SignalCallRecorder:
+    """Records the real ``signal.signal`` calls the CLI makes."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[int, Any]] = []
+        real_signal = signal.signal
+
+        def recording_signal(signum: int, handler: Any) -> Any:
+            self.calls.append((signum, handler))
+            return real_signal(signum, handler)
+
+        monkeypatch.setattr(discover.signal, "signal", recording_signal)
+
+    def handlers_for(self, signum: int) -> list[Any]:
+        return [handler for called, handler in self.calls if called == signum]
+
+
+def _clean_disposition(**overrides: Any) -> DiscoveryCleanupDisposition:
+    values: dict[str, Any] = {
+        "state": board_discovery_service.CLEANUP_STATE_SAFE_TO_DISPOSE,
+        "heartbeat_started": True,
+        "heartbeat_alive": False,
+        "service_heartbeats_alive": False,
+        "release_attempted": True,
+        "release_completed": True,
+        "issues": (),
+        "source_id": SOURCE_ID,
+        "run_id": RUN_ID,
+    }
+    values.update(overrides)
+    return DiscoveryCleanupDisposition(**values)
+
+
+def _blocked_disposition() -> DiscoveryCleanupDisposition:
+    return _clean_disposition(
+        state=board_discovery_service.CLEANUP_STATE_DISPOSAL_BLOCKED,
+        heartbeat_alive=True,
+        service_heartbeats_alive=True,
+        release_attempted=False,
+        release_completed=False,
+        issues=("HeartbeatThreadAlive",),
+    )
+
+
+def _interrupt(
+    exc: BaseException,
+    disposition: Optional[DiscoveryCleanupDisposition] = None,
+) -> BaseException:
+    if disposition is not None:
+        setattr(exc, discover._CLEANUP_DISPOSITION_ATTRIBUTE, disposition)
+    return exc
+
+
+def test_graceful_shutdown_is_a_base_exception_carrying_only_the_signal() -> None:
+    assert issubclass(discover.GracefulShutdown, BaseException)
+    assert not issubclass(discover.GracefulShutdown, Exception)
+
+    shutdown = discover.GracefulShutdown(signal.SIGINT)
+
+    assert shutdown.signum == signal.SIGINT
+    assert shutdown.signame == "SIGINT"
+    assert shutdown.exit_code == 130
+    assert str(shutdown) == f"shutdown signal {int(signal.SIGINT)}"
+
+
+def test_signal_exit_code_contract() -> None:
+    assert discover.GracefulShutdown(signal.SIGTERM).exit_code == 143
+    assert discover.GracefulShutdown(signal.SIGINT).exit_code == 130
+    assert discover.EXIT_SIGTERM == 143
+    assert discover.EXIT_INTERRUPTED == 130
+
+
+def test_cli_reads_the_service_documented_disposition_attribute() -> None:
+    assert (
+        discover._CLEANUP_DISPOSITION_ATTRIBUTE
+        == board_discovery_service.CLEANUP_DISPOSITION_ATTRIBUTE
+        == "discovery_cleanup_disposition"
+    )
+
+
+def test_signal_handler_raises_once_and_ignores_repeated_signals() -> None:
+    controller = discover._ShutdownSignalController()
+
+    with pytest.raises(discover.GracefulShutdown) as exc_info:
+        controller._handle(signal.SIGINT, None)
+
+    assert exc_info.value.signum == signal.SIGINT
+    assert controller.received is exc_info.value
+    assert controller._handle(signal.SIGTERM, None) is None
+    assert controller.received is exc_info.value
+
+
+def test_signal_handlers_are_not_installed_from_a_non_main_thread() -> None:
+    controller = discover._ShutdownSignalController()
+    installed: list[tuple[int, ...]] = []
+
+    def install_off_main_thread() -> None:
+        controller.install()
+        installed.append(controller.installed_signals)
+
+    worker = threading.Thread(target=install_off_main_thread)
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert installed == [()]
+    assert controller.install_error == "not-main-thread"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--dry-run"],
+        [str(SOURCE_ID), "--all"],
+        [str(SOURCE_ID), "--all", "--dry-run"],
+        ["not-a-uuid"],
+        ["--unknown-option"],
+    ],
+)
+def test_usage_errors_exit_2_without_installing_signal_handlers(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    _forbid_dependency_loading(monkeypatch)
+    recorder = _SignalCallRecorder(monkeypatch)
+
+    code, stdout, stderr = _run_main_exit(argv)
+
+    assert code == 2
+    assert recorder.calls == []
+
+
+def test_help_exits_0_without_installing_signal_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_dependency_loading(monkeypatch)
+    recorder = _SignalCallRecorder(monkeypatch)
+
+    code, stdout, stderr = _run_main_exit(["--help"])
+
+    assert code == 0
+    assert recorder.calls == []
+    assert "143" in stdout
+
+
+def test_signal_handlers_are_installed_after_validation_and_restored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGINT),
+            _clean_disposition(),
+        )
+    )
+    env = _install_dependencies(monkeypatch, service)
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    recorder = _SignalCallRecorder(monkeypatch)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert env.engine.dispose_calls == 1
+    assert recorder.handlers_for(signal.SIGINT)[0] is not previous_int
+    assert recorder.handlers_for(signal.SIGTERM)[0] is not previous_term
+    assert recorder.handlers_for(signal.SIGINT)[-1] is previous_int
+    assert recorder.handlers_for(signal.SIGTERM)[-1] is previous_term
+    assert signal.getsignal(signal.SIGINT) is previous_int
+    assert signal.getsignal(signal.SIGTERM) is previous_term
+
+
+def test_sigint_with_clean_disposition_disposes_engine_once_and_returns_130(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGINT),
+            _clean_disposition(),
+        )
+    )
     env = _install_dependencies(monkeypatch, service)
 
     code, stdout, stderr = _run_main([str(SOURCE_ID)])
@@ -1053,5 +1272,983 @@ def test_keyboard_interrupt_returns_130_and_disposes_engine_once(
     assert env.engine.dispose_calls == 1
     assert service.calls == [("discover_source", (SOURCE_ID,), {})]
     assert stdout == ""
-    assert "Interrupted" in stderr
-    assert "TTL" in stderr
+    assert "lease cleanup completed" in stderr
+    assert "no lease heartbeat is running" in stderr
+    assert "not clean" not in stderr
+
+
+def test_sigterm_with_clean_disposition_disposes_engine_once_and_returns_143(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        batch_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGTERM),
+            _clean_disposition(),
+        )
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main(["--all"])
+
+    assert code == 143
+    assert env.engine.dispose_calls == 1
+    assert service.calls == [("discover_active_sources", (), {})]
+    assert stdout == ""
+    assert "lease cleanup completed" in stderr
+
+
+def test_sigterm_with_blocked_disposition_skips_disposal_and_reports_unclean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGTERM),
+            _blocked_disposition(),
+        )
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 143
+    assert env.engine.dispose_calls == 0
+    assert stdout == ""
+    assert "heartbeat may still be running" in stderr
+    assert "not clean" in stderr
+    assert "was not disposed" in stderr
+    assert "HeartbeatThreadAlive" not in stderr
+
+
+def test_unknown_disposition_state_skips_disposal_and_reports_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGINT),
+            _clean_disposition(
+                state=board_discovery_service.CLEANUP_STATE_UNKNOWN,
+                heartbeat_alive=None,
+                service_heartbeats_alive=None,
+                release_attempted=False,
+                release_completed=False,
+                issues=(),
+            ),
+        )
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert env.engine.dispose_calls == 0
+    assert stdout == ""
+    assert "could not be confirmed" in stderr
+    assert "not clean" in stderr
+    assert "was not disposed" in stderr
+
+
+def test_cleanup_incomplete_disposition_disposes_and_does_not_claim_clean_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGINT),
+            _clean_disposition(
+                release_completed=False,
+                issues=("LeaseReleaseFailed",),
+            ),
+        )
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert env.engine.dispose_calls == 1
+    assert stdout == ""
+    assert "shutdown is not clean" in stderr
+    assert "LeaseReleaseFailed" not in stderr
+
+
+def test_disposal_failure_during_shutdown_preserves_signal_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGTERM),
+            _clean_disposition(),
+        )
+    )
+    env = _install_dependencies(
+        monkeypatch,
+        service,
+        dispose_error=RuntimeError("secret-dispose-detail"),
+    )
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 143
+    assert env.engine.dispose_calls == 1
+    assert stdout == ""
+    assert "dispose" in stderr
+    assert "secret-dispose-detail" not in stderr
+
+
+def test_dry_run_interrupt_disposes_engine_because_no_lease_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(preview_error=KeyboardInterrupt())
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID), "--dry-run"])
+
+    assert code == 130
+    assert env.engine.dispose_calls == 1
+    assert stdout == ""
+    assert "no lease" in stderr
+
+
+def test_interrupt_during_dependency_loading_returns_130_without_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def interrupt_loading() -> discover._RuntimeDependencies:
+        raise discover.GracefulShutdown(signal.SIGINT)
+
+    monkeypatch.setattr(
+        discover, "_load_runtime_dependencies", interrupt_loading
+    )
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert stdout == ""
+    assert "no lease" in stderr
+
+
+def test_interrupt_during_runtime_build_disposes_engine_once_and_returns_143(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService()
+    env = _install_dependencies(
+        monkeypatch,
+        service,
+        build_error=discover.GracefulShutdown(signal.SIGTERM),
+    )
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 143
+    assert env.engine.dispose_calls == 1
+    assert service.calls == []
+    assert "no lease" in stderr
+
+
+def test_signal_during_engine_disposal_returns_signal_code_and_disposes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_make_result(status="completed")
+    )
+    env = _install_dependencies(
+        monkeypatch,
+        service,
+        dispose_error=discover.GracefulShutdown(signal.SIGTERM),
+    )
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 143
+    assert env.engine.dispose_calls == 1
+    assert "status=completed" in stdout
+    assert "disposal was interrupted" in stderr
+
+
+def test_signal_during_disposal_preserves_nonzero_primary_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_make_result(status="partial")
+    )
+    env = _install_dependencies(
+        monkeypatch,
+        service,
+        dispose_error=KeyboardInterrupt(),
+    )
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 3
+    assert env.engine.dispose_calls == 1
+    assert "disposal was interrupted" in stderr
+
+
+# ---------------------------------------------------------------------------
+# REV2: universal heartbeat-safe disposal and propagating BaseExceptions
+# ---------------------------------------------------------------------------
+
+
+def test_normal_execution_skips_disposal_when_heartbeat_may_be_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_make_result(status="completed"),
+        live_heartbeats=True,
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 1
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert "status=completed" in stdout
+    assert "heartbeat may still be running" in stderr
+    assert "was not disposed" in stderr
+    assert "not clean" in stderr
+
+
+def test_normal_execution_live_heartbeat_preserves_nonzero_primary_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_skipped_result("AlreadyLeased"),
+        live_heartbeats=True,
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 4
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert "status=skipped" in stdout
+    assert "heartbeat may still be running" in stderr
+    assert "was not disposed" in stderr
+
+
+def test_normal_execution_skips_disposal_when_liveness_check_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_make_result(status="completed"),
+        liveness_error=RuntimeError("secret-liveness-detail"),
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 1
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert "status=completed" in stdout
+    assert "could not be confirmed" in stderr
+    assert "was not disposed" in stderr
+    assert "secret-liveness-detail" not in stderr
+
+
+def test_sigint_with_clean_disposition_and_live_heartbeat_skips_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGINT),
+            _clean_disposition(),
+        ),
+        live_heartbeats=True,
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert stdout == ""
+    assert "heartbeat may still be running" in stderr
+    assert "was not disposed" in stderr
+    assert "not clean" in stderr
+    assert "lease cleanup completed" not in stderr
+
+
+def test_sigint_with_clean_disposition_and_failed_liveness_check_skips_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGINT),
+            _clean_disposition(),
+        ),
+        liveness_error=RuntimeError("secret-liveness-detail"),
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert "could not be confirmed" in stderr
+    assert "was not disposed" in stderr
+    assert "secret-liveness-detail" not in stderr
+
+
+@pytest.mark.parametrize(
+    "liveness_error, expected_code",
+    [
+        (discover.GracefulShutdown(signal.SIGTERM), 143),
+        (discover.GracefulShutdown(signal.SIGINT), 130),
+        (KeyboardInterrupt("secret-liveness-interrupt"), 130),
+    ],
+)
+def test_signal_during_final_liveness_check_is_interrupted_and_skips_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+    liveness_error: BaseException,
+    expected_code: int,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_make_result(status="completed"),
+        liveness_error=liveness_error,
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == expected_code
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert "status=completed" in stdout
+    assert "could not be confirmed" in stderr
+    assert "was not disposed" in stderr
+    assert "secret-liveness-interrupt" not in stderr
+
+
+def test_heartbeat_safety_propagates_shutdown_signals_unchanged() -> None:
+    original = discover.GracefulShutdown(signal.SIGTERM)
+
+    class _SignallingService:
+        def has_live_heartbeats(self) -> bool:
+            raise original
+
+    with pytest.raises(discover.GracefulShutdown) as exc_info:
+        discover._heartbeat_safety(_SignallingService())
+
+    assert exc_info.value is original
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        CLEANUP_ISSUE_ACQUISITION_OUTCOME_UNKNOWN,
+        CLEANUP_ISSUE_RUN_CREATION_OUTCOME_UNKNOWN,
+    ],
+)
+def test_unknown_acquisition_or_run_creation_issue_is_cleanup_incomplete_and_disposes_if_safe(
+    monkeypatch: pytest.MonkeyPatch,
+    issue: str,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGINT),
+            _clean_disposition(issues=(issue,)),
+        )
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 130
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 1
+    assert stdout == ""
+    assert "shutdown is not clean" in stderr
+    assert issue not in stderr
+
+
+def _run_main_expect_base_exception(
+    argv: list[str],
+) -> tuple[BaseException, str, str]:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            discover.main(argv)
+        except BaseException as exc:  # noqa: BLE001 - test harness
+            return exc, stdout.getvalue(), stderr.getvalue()
+    raise AssertionError("expected a propagating BaseException")
+
+
+def test_system_exit_propagates_unchanged_after_liveness_confirmed_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = SystemExit(7)
+    service = _FakeDiscoveryService(source_error=original)
+    env = _install_dependencies(monkeypatch, service)
+
+    exc, stdout, stderr = _run_main_expect_base_exception([str(SOURCE_ID)])
+
+    assert exc is original
+    assert exc.code == 7
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 1
+    assert stdout == ""
+    assert stderr == ""
+
+
+def test_system_exit_with_live_heartbeat_propagates_unchanged_and_skips_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = SystemExit("secret-exit-detail")
+    service = _FakeDiscoveryService(
+        source_error=original,
+        live_heartbeats=True,
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    exc, stdout, stderr = _run_main_expect_base_exception([str(SOURCE_ID)])
+
+    assert exc is original
+    assert exc.code == "secret-exit-detail"
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert stdout == ""
+    assert "heartbeat may still be running" in stderr
+    assert "was not disposed" in stderr
+    assert "secret-exit-detail" not in stderr
+
+
+class _CustomBaseException(BaseException):
+    pass
+
+
+def test_unexpected_base_exception_with_clean_disposition_propagates_and_disposes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = _interrupt(
+        _CustomBaseException("secret-custom-detail"),
+        _clean_disposition(),
+    )
+    service = _FakeDiscoveryService(source_error=original)
+    env = _install_dependencies(monkeypatch, service)
+
+    exc, stdout, stderr = _run_main_expect_base_exception([str(SOURCE_ID)])
+
+    assert exc is original
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 1
+    assert stdout == ""
+    assert "secret-custom-detail" not in stderr
+
+
+def test_unexpected_base_exception_with_blocked_disposition_propagates_and_skips_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = _interrupt(
+        _CustomBaseException("secret-custom-detail"),
+        _blocked_disposition(),
+    )
+    service = _FakeDiscoveryService(source_error=original)
+    env = _install_dependencies(monkeypatch, service)
+
+    exc, stdout, stderr = _run_main_expect_base_exception([str(SOURCE_ID)])
+
+    assert exc is original
+    assert env.engine.dispose_calls == 0
+    assert stdout == ""
+    assert stderr == ""
+
+
+# ---------------------------------------------------------------------------
+# REV4: non-Exception BaseException propagation from liveness checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "liveness_error",
+    [
+        SystemExit(9),
+        _CustomBaseException("secret-liveness-base-exception"),
+    ],
+)
+def test_heartbeat_safety_propagates_non_exception_base_exceptions_unchanged(
+    liveness_error: BaseException,
+) -> None:
+    class _RaisingService:
+        def has_live_heartbeats(self) -> bool:
+            raise liveness_error
+
+    with pytest.raises(BaseException) as exc_info:
+        discover._heartbeat_safety(_RaisingService())
+
+    assert exc_info.value is liveness_error
+
+
+@pytest.mark.parametrize(
+    "liveness_error",
+    [
+        SystemExit(9),
+        _CustomBaseException("secret-liveness-base-exception"),
+    ],
+)
+def test_non_exception_base_exception_during_final_liveness_check_propagates_without_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+    liveness_error: BaseException,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_make_result(status="completed"),
+        liveness_error=liveness_error,
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    exc, stdout, stderr = _run_main_expect_base_exception([str(SOURCE_ID)])
+
+    assert exc is liveness_error
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert "status=completed" in stdout
+    assert "could not be confirmed" in stderr
+    assert "was not disposed" in stderr
+    assert "secret-liveness-base-exception" not in stderr
+
+
+@pytest.mark.parametrize(
+    ("primary_error", "liveness_error"),
+    [
+        (SystemExit(7), SystemExit(99)),
+        (
+            _CustomBaseException("primary-base-error"),
+            _CustomBaseException("secondary-liveness-base-error"),
+        ),
+        (SystemExit(7), _CustomBaseException("secondary-liveness-base-error")),
+    ],
+)
+def test_liveness_base_exception_does_not_replace_primary_base_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    primary_error: BaseException,
+    liveness_error: BaseException,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=primary_error,
+        liveness_error=liveness_error,
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    exc, stdout, stderr = _run_main_expect_base_exception([str(SOURCE_ID)])
+
+    assert exc is primary_error
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert stdout == ""
+    assert "could not be confirmed" in stderr
+    assert "was not disposed" in stderr
+    assert "secondary-liveness-base-error" not in stderr
+
+
+def test_liveness_base_exception_does_not_replace_primary_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_error=_interrupt(
+            discover.GracefulShutdown(signal.SIGTERM),
+            _clean_disposition(),
+        ),
+        liveness_error=_CustomBaseException("secondary-liveness-base-error"),
+    )
+    env = _install_dependencies(monkeypatch, service)
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 143
+    assert service.liveness_calls >= 1
+    assert env.engine.dispose_calls == 0
+    assert stdout == ""
+    assert "could not be confirmed" in stderr
+    assert "was not disposed" in stderr
+    assert "secondary-liveness-base-error" not in stderr
+
+
+# ---------------------------------------------------------------------------
+# REV2: all-or-nothing signal installation
+# ---------------------------------------------------------------------------
+
+
+def test_signal_install_failure_rolls_back_exact_previous_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = discover._ShutdownSignalController()
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    real_signal = signal.signal
+    calls: list[tuple[int, Any]] = []
+    failed = {"value": False}
+
+    def failing_signal(signum: int, handler: Any) -> Any:
+        calls.append((signum, handler))
+        if (
+            signum == signal.SIGTERM
+            and handler == controller._handle
+            and not failed["value"]
+        ):
+            failed["value"] = True
+            raise OSError("cannot install SIGTERM handler")
+        return real_signal(signum, handler)
+
+    monkeypatch.setattr(discover.signal, "signal", failing_signal)
+    try:
+        assert controller.install() is False
+        assert controller.install_error == "OSError"
+        assert controller.installed_signals == ()
+        assert signal.getsignal(signal.SIGINT) is previous_int
+        assert signal.getsignal(signal.SIGTERM) is previous_term
+        assert (signal.SIGINT, previous_int) in calls
+    finally:
+        real_signal(signal.SIGINT, previous_int)
+        real_signal(signal.SIGTERM, previous_term)
+
+
+def test_signal_during_install_restores_handlers_and_propagates_original(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = discover._ShutdownSignalController()
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    real_signal = signal.signal
+    original = discover.GracefulShutdown(signal.SIGTERM)
+    calls: list[tuple[int, Any]] = []
+
+    def signal_after_install(signum: int, handler: Any) -> Any:
+        calls.append((signum, handler))
+        if signum == signal.SIGINT and handler == controller._handle:
+            real_signal(signum, handler)
+            raise original
+        return real_signal(signum, handler)
+
+    monkeypatch.setattr(discover.signal, "signal", signal_after_install)
+    try:
+        with pytest.raises(discover.GracefulShutdown) as exc_info:
+            controller.install()
+        assert exc_info.value is original
+        assert controller.installed_signals == ()
+        assert signal.getsignal(signal.SIGINT) is previous_int
+        assert signal.getsignal(signal.SIGTERM) is previous_term
+        assert (signal.SIGINT, previous_int) in calls
+    finally:
+        real_signal(signal.SIGINT, previous_int)
+        real_signal(signal.SIGTERM, previous_term)
+
+
+def test_non_main_thread_install_never_calls_signal_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = _SignalCallRecorder(monkeypatch)
+    controller = discover._ShutdownSignalController()
+    results: list[bool] = []
+
+    def worker_main() -> None:
+        results.append(controller.install())
+
+    worker = threading.Thread(target=worker_main)
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert results == [False]
+    assert recorder.calls == []
+    assert controller.installed_signals == ()
+    assert controller.install_error == "not-main-thread"
+
+
+def test_main_does_not_load_runtime_when_signal_install_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService(
+        source_result=_make_result(status="completed")
+    )
+    env = _install_dependencies(monkeypatch, service)
+    monkeypatch.setattr(
+        discover._ShutdownSignalController,
+        "install",
+        lambda self: False,
+    )
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 1
+    assert env.loader_calls == []
+    assert env.factory_calls == []
+    assert env.engine.dispose_calls == 0
+    assert service.calls == []
+    assert stdout == ""
+    assert "could not install required signal handlers" in stderr
+
+
+# ---------------------------------------------------------------------------
+# REV3: signal-handler restoration race
+# ---------------------------------------------------------------------------
+
+
+class _SignalDuringDetachController(discover._ShutdownSignalController):
+    """Inject a signal exactly when saved handlers are detached."""
+
+    def __init__(self, injected_signum: int) -> None:
+        super().__init__()
+        object.__setattr__(self, "_injected_signum", injected_signum)
+        object.__setattr__(self, "injected", False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if (
+            name == "_previous"
+            and value == []
+            and getattr(self, "_injected_signum", None) is not None
+            and not getattr(self, "injected", False)
+        ):
+            object.__setattr__(self, name, value)
+            object.__setattr__(self, "injected", True)
+            self._handle(self._injected_signum, None)
+            return
+        object.__setattr__(self, name, value)
+
+
+def test_signal_during_handler_restoration_restores_both_and_preserves_original(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = _SignalDuringDetachController(signal.SIGINT)
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    real_signal = signal.signal
+
+    try:
+        assert controller.install() is True
+        original = discover.GracefulShutdown(signal.SIGTERM)
+        with pytest.raises(discover.GracefulShutdown) as exc_info:
+            try:
+                raise original
+            finally:
+                controller.restore()
+
+        assert exc_info.value is original
+        assert controller.injected is True
+        assert controller.installed_signals == ()
+        assert signal.getsignal(signal.SIGINT) is previous_int
+        assert signal.getsignal(signal.SIGTERM) is previous_term
+    finally:
+        real_signal(signal.SIGINT, previous_int)
+        real_signal(signal.SIGTERM, previous_term)
+
+
+# ---------------------------------------------------------------------------
+# REV3: deferred shutdown during dependency import and engine handoff
+# ---------------------------------------------------------------------------
+
+
+def test_signal_between_handler_restorations_restores_both_and_preserves_original(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = discover._ShutdownSignalController()
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    real_signal = signal.signal
+    injected: list[bool] = []
+    original = discover.GracefulShutdown(signal.SIGTERM)
+
+    def signal_between_restorations(signum: int, handler: Any) -> Any:
+        result = real_signal(signum, handler)
+        if handler is previous_int and not injected:
+            injected.append(True)
+            # SIGINT is restored, SIGTERM still points at the CLI handler.
+            # Deliver a signal through the controller while restoration of
+            # the remaining handler is still pending.
+            assert controller._handle(signal.SIGINT, None) is None
+        return result
+
+    monkeypatch.setattr(discover.signal, "signal", signal_between_restorations)
+    try:
+        assert controller.install() is True
+        with pytest.raises(discover.GracefulShutdown) as exc_info:
+            try:
+                raise original
+            finally:
+                controller.restore()
+
+        assert exc_info.value is original
+        assert injected == [True]
+        assert controller.installed_signals == ()
+        assert signal.getsignal(signal.SIGINT) is previous_int
+        assert signal.getsignal(signal.SIGTERM) is previous_term
+    finally:
+        real_signal(signal.SIGINT, previous_int)
+        real_signal(signal.SIGTERM, previous_term)
+
+
+def test_deferred_first_shutdown_is_raised_after_deferral_and_repeats_ignored() -> None:
+    controller = discover._ShutdownSignalController()
+
+    with controller.defer_first_shutdown():
+        assert controller._handle(signal.SIGTERM, None) is None
+        pending = controller.received
+        assert isinstance(pending, discover.GracefulShutdown)
+        assert pending.signum == signal.SIGTERM
+        # Later signals while deferred are ignored too.
+        assert controller._handle(signal.SIGINT, None) is None
+        assert controller.received is pending
+
+    with pytest.raises(discover.GracefulShutdown) as exc_info:
+        controller.raise_pending_shutdown()
+
+    assert exc_info.value is pending
+    assert controller._handle(signal.SIGINT, None) is None
+    assert controller._handle(signal.SIGTERM, None) is None
+
+
+def _write_probe_database_module(
+    tmp_path: Any, module_name: str, probe_name: str
+) -> None:
+    source = (
+        "import sys\n"
+        f"probe = sys.modules[{probe_name!r}]\n"
+        "engine = probe.make_engine()\n"
+        "probe.after_engine(engine)\n"
+    )
+    (tmp_path / f"{module_name}.py").write_text(source, encoding="utf-8")
+
+
+def test_real_failed_partial_module_import_is_removed_from_sys_modules(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module_name = f"_jobsprint_partial_probe_{uuid.uuid4().hex}"
+    probe_name = f"_jobsprint_probe_{uuid.uuid4().hex}"
+    _write_probe_database_module(tmp_path, module_name, probe_name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    created: list[_FakeEngine] = []
+    original = discover.GracefulShutdown(signal.SIGINT)
+
+    def make_engine() -> _FakeEngine:
+        engine = _FakeEngine()
+        created.append(engine)
+        return engine
+
+    def after_engine(_engine: Any) -> None:
+        raise original
+
+    sys.modules[probe_name] = SimpleNamespace(
+        make_engine=make_engine, after_engine=after_engine
+    )
+    try:
+        with pytest.raises(discover.GracefulShutdown) as exc_info:
+            importlib.import_module(module_name)
+
+        assert exc_info.value is original
+        assert module_name not in sys.modules
+        assert len(created) == 1
+        assert created[0].dispose_calls == 0
+    finally:
+        sys.modules.pop(probe_name, None)
+        sys.modules.pop(module_name, None)
+
+
+def test_deferred_signal_during_real_module_import_hands_off_and_disposes_once(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module_name = f"_jobsprint_deferred_probe_{uuid.uuid4().hex}"
+    probe_name = f"_jobsprint_probe_{uuid.uuid4().hex}"
+    _write_probe_database_module(tmp_path, module_name, probe_name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    created: list[_FakeEngine] = []
+    import_calls: list[str] = []
+    module_loaded_after_import: list[bool] = []
+    module_loaded_during_dispose: list[bool] = []
+    dispose_handler_results: list[Any] = []
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def make_engine() -> _FakeEngine:
+        engine = _FakeEngine()
+        real_dispose = engine.dispose
+
+        def probing_dispose() -> None:
+            module_loaded_during_dispose.append(
+                module_name in sys.modules
+            )
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            dispose_handler_results.append(
+                handler(signal.SIGINT, None)
+            )
+            real_dispose()
+
+        engine.dispose = probing_dispose  # type: ignore[method-assign]
+        created.append(engine)
+        return engine
+
+    def after_engine(_engine: Any) -> None:
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        # Simulates the first signal arriving inside the database module
+        # after engine creation but before the import completes.
+        handler(signal.SIGTERM, None)
+
+    def import_database_bindings() -> tuple[Any, Any]:
+        import_calls.append(module_name)
+        module = importlib.import_module(module_name)
+        module_loaded_after_import.append(module_name in sys.modules)
+        return object(), module.engine
+
+    sys.modules[probe_name] = SimpleNamespace(
+        make_engine=make_engine, after_engine=after_engine
+    )
+    monkeypatch.setattr(
+        discover, "_import_database_bindings", import_database_bindings
+    )
+    try:
+        code, stdout, stderr = _run_main([str(SOURCE_ID)])
+    finally:
+        sys.modules.pop(probe_name, None)
+        sys.modules.pop(module_name, None)
+
+    assert code == 143
+    assert import_calls == [module_name]
+    assert module_loaded_after_import == [True]
+    assert module_loaded_during_dispose == [True]
+    assert len(created) == 1
+    assert created[0].dispose_calls == 1
+    assert dispose_handler_results == [None]
+    assert stdout == ""
+    assert "no lease" in stderr
+    assert signal.getsignal(signal.SIGINT) is previous_int
+    assert signal.getsignal(signal.SIGTERM) is previous_term
+
+
+def test_post_import_engine_handoff_boundary_defers_signal_until_owned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _FakeDiscoveryService()
+    env = _install_dependencies(monkeypatch, service)
+    signal_fired: list[bool] = []
+
+    class _HandoffDependencies:
+        @property
+        def engine(self) -> _FakeEngine:
+            if not signal_fired:
+                signal_fired.append(True)
+                handler = signal.getsignal(signal.SIGTERM)
+                assert callable(handler)
+                handler(signal.SIGTERM, None)
+            return env.engine
+
+    def load_dependencies() -> _HandoffDependencies:
+        env.loader_calls.append(True)
+        return _HandoffDependencies()
+
+    monkeypatch.setattr(
+        discover, "_load_runtime_dependencies", load_dependencies
+    )
+
+    code, stdout, stderr = _run_main([str(SOURCE_ID)])
+
+    assert code == 143
+    assert signal_fired == [True]
+    assert env.loader_calls == [True]
+    assert env.factory_calls == []
+    assert env.engine.dispose_calls == 1
+    assert service.calls == []
+    assert stdout == ""
+    assert "no lease" in stderr
