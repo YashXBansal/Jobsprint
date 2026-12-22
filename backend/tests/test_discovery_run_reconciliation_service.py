@@ -574,3 +574,118 @@ def test_reconciliation_rejects_naive_cursor(session_factory):
             stale_before=datetime.now(timezone.utc),
             cursor=cursor,
         )
+
+
+def test_reconciliation_source_id_filters_matching_runs_and_preserves_other_sources(
+    db_session, session_factory
+):
+    source_a = _seed_source(db_session, board="filter-a")
+    source_b = _seed_source(db_session, board="filter-b")
+    _seed_lease(db_session, source_a.id, fencing_version=1, state="released")
+    _seed_lease(db_session, source_b.id, fencing_version=1, state="released")
+    run_a = _seed_run(db_session, source_a.id)
+    run_b = _seed_run(db_session, source_b.id)
+    db_session.commit()
+
+    summary = _run_service(session_factory).reconcile_stale_runs(
+        stale_before=datetime.now(timezone.utc),
+        source_id=source_a.id,
+    )
+
+    assert summary.candidate_count == 1
+    assert summary.reconciled_count == 1
+    assert summary.items[0].run_id == run_a.id
+    assert summary.items[0].source_id == source_a.id
+    assert summary.items[0].disposition == "reconciled"
+    db_session.expire_all()
+    assert db_session.get(DiscoveryRun, run_a.id).status == "failed"
+    assert db_session.get(DiscoveryRun, run_b.id).status == "running"
+
+
+def test_reconciliation_source_id_works_with_cursor_pagination(
+    db_session, session_factory
+):
+    base = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+    source_a = _seed_source(db_session, board="page-a")
+    source_b = _seed_source(db_session, board="page-b")
+    _seed_lease(db_session, source_a.id, fencing_version=1, state="released")
+    _seed_lease(db_session, source_b.id, fencing_version=1, state="released")
+    run_a1 = _seed_run(db_session, source_a.id, started_at=base)
+    _seed_run(db_session, source_b.id, started_at=base + timedelta(minutes=1))
+    run_a2 = _seed_run(db_session, source_a.id, started_at=base + timedelta(minutes=2))
+    db_session.commit()
+
+    service = _run_service(session_factory)
+    cutoff = base + timedelta(hours=1)
+    first = service.reconcile_stale_runs(
+        stale_before=cutoff,
+        limit=1,
+        source_id=source_a.id,
+    )
+    assert first.candidate_count == 1
+    assert first.items[0].run_id == run_a1.id
+    assert first.next_cursor is not None
+
+    second = service.reconcile_stale_runs(
+        stale_before=cutoff,
+        limit=1,
+        cursor=first.next_cursor,
+        source_id=source_a.id,
+    )
+    assert second.candidate_count == 1
+    assert second.items[0].run_id == run_a2.id
+    assert second.next_cursor is not None
+
+    third = service.reconcile_stale_runs(
+        stale_before=cutoff,
+        limit=1,
+        cursor=second.next_cursor,
+        source_id=source_a.id,
+    )
+    assert third.candidate_count == 0
+    assert third.next_cursor is None
+
+
+def test_reconciliation_source_id_with_no_matching_runs_returns_empty_summary(
+    session_factory,
+):
+    summary = _run_service(session_factory).reconcile_stale_runs(
+        stale_before=datetime.now(timezone.utc),
+        source_id=uuid.uuid4(),
+    )
+
+    assert summary.candidate_count == 0
+    assert summary.reconciled_count == 0
+    assert summary.deferred_count == 0
+    assert summary.skipped_count == 0
+    assert summary.failed_count == 0
+    assert summary.items == ()
+    assert summary.next_cursor is None
+
+
+def test_reconciliation_rejects_invalid_source_id(session_factory):
+    with pytest.raises(ValueError):
+        _run_service(session_factory).reconcile_stale_runs(
+            stale_before=datetime.now(timezone.utc),
+            source_id="not-a-uuid",  # type: ignore[arg-type]
+        )
+
+
+def test_reconciliation_without_source_id_processes_all_sources(
+    db_session, session_factory
+):
+    source_a = _seed_source(db_session, board="all-a")
+    source_b = _seed_source(db_session, board="all-b")
+    _seed_lease(db_session, source_a.id, fencing_version=1, state="released")
+    _seed_lease(db_session, source_b.id, fencing_version=1, state="released")
+    run_a = _seed_run(db_session, source_a.id)
+    run_b = _seed_run(db_session, source_b.id)
+    db_session.commit()
+
+    summary = _run_service(session_factory).reconcile_stale_runs(
+        stale_before=datetime.now(timezone.utc),
+    )
+
+    assert summary.candidate_count == 2
+    assert summary.reconciled_count == 2
+    assert {item.run_id for item in summary.items} == {run_a.id, run_b.id}

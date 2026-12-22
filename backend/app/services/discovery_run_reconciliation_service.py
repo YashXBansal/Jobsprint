@@ -163,6 +163,7 @@ class DiscoveryRunReconciliationService:
         stale_before: datetime,
         limit: int = _DEFAULT_BATCH_SIZE,
         cursor: Optional[DiscoveryRunReconciliationCursor] = None,
+        source_id: Optional[uuid.UUID] = None,
     ) -> DiscoveryRunReconciliationSummary:
         """Reconcile at most ``limit`` old running rows.
 
@@ -174,6 +175,9 @@ class DiscoveryRunReconciliationService:
             raise ValueError("stale_before must be a timezone-aware datetime.")
         if type(limit) is not int or not 1 <= limit <= _MAX_BATCH_SIZE:
             raise ValueError(f"limit must be an integer between 1 and {_MAX_BATCH_SIZE}.")
+
+        if source_id is not None and not isinstance(source_id, uuid.UUID):
+            raise ValueError("source_id must be a UUID.")
 
         stale_before = stale_before.astimezone(timezone.utc)
         if cursor is not None:
@@ -191,7 +195,10 @@ class DiscoveryRunReconciliationService:
             )
 
         candidates = self._load_candidates(
-            stale_before=stale_before, limit=limit, cursor=cursor
+            stale_before=stale_before,
+            limit=limit,
+            cursor=cursor,
+            source_id=source_id,
         )
         items = tuple(
             self._reconcile_candidate(run_id, source_id, stale_before)
@@ -226,6 +233,7 @@ class DiscoveryRunReconciliationService:
         stale_before: datetime,
         limit: int,
         cursor: Optional[DiscoveryRunReconciliationCursor],
+        source_id: Optional[uuid.UUID] = None,
     ) -> list[tuple[uuid.UUID, uuid.UUID, datetime]]:
         session: Optional[Session] = None
         try:
@@ -234,6 +242,8 @@ class DiscoveryRunReconciliationService:
                 DiscoveryRun.status == "running",
                 DiscoveryRun.started_at < stale_before,
             ]
+            if source_id is not None:
+                predicates.append(DiscoveryRun.source_id == source_id)
             if cursor is not None:
                 predicates.append(
                     or_(
