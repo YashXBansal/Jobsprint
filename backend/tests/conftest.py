@@ -1,8 +1,11 @@
+import atexit
 import os
+import tempfile
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.main import app
@@ -11,13 +14,24 @@ from app.core.config import settings
 from app.models import Base
 
 
-SQLALCHEMY_TEST_DATABASE_URL = "sqlite:///./test_jobsprint.db"
+# Keep the SQLite test database outside the repository's Docker
+# bind-mounted directory. This avoids host-filesystem I/O issues.
+_TEST_DATABASE_DIRECTORY = tempfile.TemporaryDirectory(
+    prefix="jobsprint-tests-"
+)
+
+SQLALCHEMY_TEST_DATABASE_URL = URL.create(
+    drivername="sqlite",
+    database=os.path.join(
+        _TEST_DATABASE_DIRECTORY.name,
+        "test_jobsprint.db",
+    ),
+)
 
 engine = create_engine(
     SQLALCHEMY_TEST_DATABASE_URL,
     connect_args={"check_same_thread": False},
 )
-
 
 # SQLite does not enforce foreign keys by default.
 # Enable foreign-key enforcement for every new connection.
@@ -36,6 +50,14 @@ TestingSessionLocal = sessionmaker(
     bind=engine,
 )
 
+def _cleanup_test_database() -> None:
+    try:
+        engine.dispose()
+    finally:
+        _TEST_DATABASE_DIRECTORY.cleanup()
+
+
+atexit.register(_cleanup_test_database)
 
 @pytest.fixture(scope="function")
 def db_session():
