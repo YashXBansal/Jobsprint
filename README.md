@@ -6,19 +6,22 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 ## Current Project Status
 
-**Documentation snapshot:** 20 December 2026
+**Documentation snapshot:** 23 December 2026
 
-**Latest pushed application commit:** `34a3a88` — `feat(discovery): add distributed source lease lifecycle`
+**Latest application commit recorded in this documentation update:** `154663c` — `feat(discovery): add stale run reconciliation CLI`. The user reports Phase 2.5.6 Units 1–4 are committed and pushed; Unit 5 (this documentation and regression record) is in progress.
 
-**Git state (20 December 2026):** the user confirmed that `34a3a88` was pushed successfully from `main` to `origin/main` (`4bebbdc..34a3a88`). The commit contains the Phase 2.5.4 backend implementation and tests. At the post-push check before this documentation refresh, `git status --short` showed only the local, uncommitted machine-specific `frontend/next.config.mjs` `allowedDevOrigins` entry; it was intentionally excluded from the commit.
+**Recent backend discovery milestones:** `01b3ee9` (runtime composition and per-source execution), `f8ec267` (read-only discovery preview), and `e01bfdd` (one-shot discovery CLI) complete Phase 2.5.5. Phase 2.5.6 Units 1–4 are `875e498` (BaseException-safe lifecycle cleanup), `ddcf865` (graceful CLI shutdown), `0e1d164` (stale-run reconciliation service), and `154663c` (one-shot reconciliation CLI). `5a2e1d7` (`test: isolate SQLite test database`) is recorded separately as test-infrastructure work, not a functional unit.
 
-**Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). The latest backend discovery milestones are `895c119` (in-process board discovery) and `34a3a88` (distributed source lease lifecycle).
+**Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). Earlier backend discovery milestones remain `895c119` (in-process board discovery) and `34a3a88` (distributed source lease lifecycle).
 
-**Recorded Alembic migration head:** `0007` (unchanged by Phase 2.5.1–2.5.4; the lease table was introduced by the existing `0005` migration)
+**Recorded Alembic migration head:** `0007` (unchanged through Phase 2.5.6 Units 1–4; the lease table was introduced by the existing `0005` migration)
 
-**Latest full backend regression (20 December 2026):** 823 passed, 0 failed, 18 warnings (801.84s). The full run set `JOBSPRINT_TEST_DATABASE_URL` to the isolated `jobsprint_test` PostgreSQL database so PostgreSQL-gated tests executed.
+**Latest user-reported backend verification:** the user executed these runs against the isolated `jobsprint_test` PostgreSQL database; execution timestamps were not recorded in this document and the documentation assistant did not run them.
 
-**Focused Phase 2.5.3–2.5.4 regression (20 December 2026):** 165 passed, 0 failed, 17 warnings (373.46s) across source leases, job-ingestion compatibility, board discovery, heartbeat/lifecycle behavior, and PostgreSQL integration tests.
+- **Full backend regression:** **1,100 passed, 0 failed, 0 skipped, 20 non-fatal warnings**.
+- **Focused Unit 4 tests (stale-run reconciliation service and CLI):** **60 passed, 0 failed, 0 skipped, 3 non-fatal warnings**.
+
+**Historical verification (20 December 2026, retained):** full backend regression **823 passed, 0 failed, 18 warnings** (801.84s), with PostgreSQL-gated tests enabled against isolated `jobsprint_test`; focused Phase 2.5.3–2.5.4 suite **165 passed, 0 failed, 17 warnings** (373.46s). These figures are historical and are not the latest Phase 2.5.6 results.
 
 **Latest frontend validation (15 December 2026):** `npm run lint`, `npm run typecheck`, and `npm run build` passed after the authentication-resilience changes. The production build compiled the catalogue and dossier routes successfully. The build continues to emit a non-failing Next.js 16.5.1 warning that React 18 support is deprecated and React 19 is required before Next.js 17.
 
@@ -61,7 +64,9 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.5.2 — Source registry:** complete and pushed before `895c119`; manifest-driven source validation/synchronization and the `sync_sources` CLI are implemented.
 - **Phase 2.5.3 — In-process board discovery:** complete and pushed in `895c119`; `BoardDiscoveryService` fetches active registered boards, persists per-source `DiscoveryRun` telemetry, and ingests each posting independently through `JobIngestionService`.
 - **Phase 2.5.4 — Distributed source execution coordination:** complete and pushed in `34a3a88`; discovery uses `SourceExecutionLeaseService` for acquisition, renewal, grant validation/fencing, and safe release, with a heartbeat lifecycle and run-only fallback for terminal/cleanup failures.
-- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.4 did not add backend HTTP routes or database migrations. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
+- **Phase 2.5.5 — Production composition:** complete; `discovery_runtime.py` wires one shared `SourceExecutionLeaseService` into discovery and ingestion, `preview_discovery()` adds a read-only eligibility preview, and `app.cli.discover` provides an explicitly invoked one-shot discovery CLI (`SOURCE_UUID` or `--all`, optional `--dry-run`). No scheduler or dedicated worker is introduced.
+- **Phase 2.5.6 Units 1–4 — Operational reliability:** complete and reported committed/pushed; discovery cleanup is BaseException-safe and publishes a machine-readable `DiscoveryCleanupDisposition`, the discovery CLI coordinates SIGINT/SIGTERM shutdown and safe at-most-once engine disposal, a service reconciles eligible stale running `DiscoveryRun` records without releasing leases or updating source health, and `app.cli.reconcile_runs` exposes one bounded reconciliation page per invocation. Unit 5 (this documentation and regression record) is in progress.
+- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.6 Units 1–4 did not add backend HTTP routes or database migrations. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
 
 ### Current milestone and remaining work
 
@@ -70,9 +75,11 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.3:** complete for the initial frontend integration and manual submission scope (`494e36e`). Its original proposed sub-phases 2.3.3–2.3.6 were moved into the more detailed Phase 2.4 delivery plan, not silently dropped; their delivery mapping is documented below.
 - **Phase 2.4.1–2.4.4:** complete — catalogue, filters, dossier, and browser-verified integration/regression.
 - **Phase 2.5.1–2.5.4:** complete — ATS board-fetch primitives, manifest-driven source registry/CLI, in-process board discovery, and distributed source execution leases with heartbeat/fencing.
-- **Latest pushed commit:** `34a3a88` — distributed source lease lifecycle. The user-confirmed push advanced `origin/main` from `4bebbdc` to `34a3a88`.
-- **Phase 2.5 remains in progress.** Discovery and source execution coordination are implemented as an explicitly invoked in-process service path. A recurring scheduler, dedicated discovery worker/deployment, transactional-outbox producer/dispatcher, automatic posting-closure policy, and broad live-provider certification are not yet implemented.
-- **Next engineering scope within Phase 2.5:** design and implement the scheduled runtime and outbox lifecycle, then separately specify safe stale/closure semantics and repeatable live-provider verification.
+- **Phase 2.5.5:** complete — shared runtime composition, read-only discovery preview, and one-shot discovery CLI.
+- **Phase 2.5.6 Units 1–4:** complete — BaseException-safe cleanup with fail-closed disposition, graceful discovery CLI shutdown, stale-run reconciliation service, and one-shot reconciliation CLI. Unit 5 documentation is in progress.
+- **Latest application commit recorded here:** `154663c` — `feat(discovery): add stale run reconciliation CLI`.
+- **Phase 2.5 remains in progress.** Discovery, lease coordination, preview, and reconciliation are explicitly invoked in-process services/operator CLIs. Stale-run reconciliation is a manual, one-shot, state-changing operation; it does not process subsequent pages automatically. A recurring scheduler, dedicated discovery worker/deployment, transactional-outbox producer/dispatcher, automatic recovery of live-but-stuck executions, automatic posting-closure/reopening policy, and broad live-provider certification are not yet implemented. A live heartbeat can continue renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease rather than reclaiming it.
+- **Next engineering scope within Phase 2.5:** design and implement the scheduled runtime and outbox lifecycle, then separately specify and approve posting availability/closure semantics and repeatable live-provider verification.
 - **Phase 2.6:** candidate-job matching and relevance ranking — planned after automated ingestion is operational.
 - **Phase 2.7:** job alerts and notifications — planned.
 - **Later:** application preparation/tracking and human-approved application automation — planned; automatic submission is not implemented.
@@ -104,11 +111,13 @@ The canonical sequence below preserves the frontend integration milestone **2.3*
 | **2.4.2** | Classification/provider filters and filter-aware pagination                                                                                   | Complete (`39bedf8`)                                                                                             |
 | **2.4.3** | Frontend job dossier                                                                                                                          | Complete (`d205f6a`)                                                                                             |
 | **2.4.4** | Catalogue/dossier integration and browser regression                                                                                          | Complete; browser-verified 15 December 2026                                                                      |
-| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **In progress** — service-layer discovery/coordination delivered; scheduled runtime remains                      |
+| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **In progress** — one-shot service/CLI capabilities delivered; scheduled runtime remains                         |
 | **2.5.1** | ATS board-fetch and ingestion primitives                                                                                                      | Complete                                                                                                         |
 | **2.5.2** | Manifest-driven source registry and synchronization CLI                                                                                       | Complete                                                                                                         |
 | **2.5.3** | In-process board discovery, per-posting persistence, and `DiscoveryRun` telemetry                                                             | Complete; pushed in `895c119`                                                                                    |
 | **2.5.4** | Distributed source execution leases, grant fencing, and heartbeat lifecycle                                                                   | Complete; pushed in `34a3a88`                                                                                    |
+| **2.5.5** | Shared runtime composition, read-only discovery preview, and one-shot discovery CLI                                                           | Complete (`01b3ee9`, `f8ec267`, `e01bfdd`)                                                                       |
+| **2.5.6** | Operational reliability: BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and one-shot CLI                 | Units 1–4 complete; Unit 5 documentation in progress                                                             |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                                  | Planned                                                                                                          |
 | **2.7**   | Job alerts and notifications                                                                                                                  | Planned                                                                                                          |
 | **Later** | Human-approved application automation                                                                                                         | Planned                                                                                                          |
@@ -230,7 +239,7 @@ Verification (10 December 2026):
 - Deterministic end-to-end tests use `httpx.MockTransport` to supply ATS responses. They do not contact a real external ATS.
 - `JobIngestionService` retries a recognized source-identity or posting-identity uniqueness race a bounded number of times, using a new database session for each attempt. If the conflict persists, it raises `PostingIdentityConflictError`, which the Jobs API maps to `409 Conflict`.
 - PostgreSQL concurrency and bounded-retry tests passed.
-- Historical full backend regression at the 11 December 2026 checkpoint: 575 passed, 0 failed, 3 warnings. The latest 15 December regression is recorded in the current verification section above.
+- Historical full backend regression at the 11 December 2026 checkpoint: 575 passed, 0 failed, 3 warnings. Later backend verification is recorded in the current status and verification sections above; this 11 December figure is historical.
 
 A single user-run live manual-ingestion smoke test against a supported ATS posting succeeded, including idempotent duplicate handling; broad external-provider certification is not claimed. In-process board discovery is implemented in Phase 2.5.3; recurring scheduling, dedicated worker execution, and background orchestration remain outstanding. The initial frontend integration is Phase 2.3; the expanded catalogue/dossier delivery is Phase 2.4.
 
@@ -344,12 +353,90 @@ Verification on 16 December 2026:
 - Stops and joins the heartbeat before normal finalization and release. If the heartbeat thread remains alive after the bounded join, the service reports cleanup failure, does not release the lease, and uses the run-only fallback so a potentially live owner cannot be treated as cleanly released.
 - Exposes cleanup errors separately from the primary source failure and includes skipped-source accounting in the batch summary. Lease tokens are not exposed in logs, errors, result objects, or execution metadata.
 
-Verification on 20 December 2026:
+Historical verification on 20 December 2026:
 
+- Full backend suite: **823 passed, 0 failed, 18 warnings** (801.84s), with PostgreSQL-gated tests enabled through isolated `jobsprint_test`.
 - Focused Phase 2.5.3–2.5.4 suite: **165 passed, 0 failed, 17 warnings** (373.46s), including PostgreSQL integration tests.
-- Full backend suite: **823 passed, 0 failed, 18 warnings** (801.84s), with PostgreSQL-gated tests enabled through the isolated `jobsprint_test` database.
 - Commit `34a3a88` (`feat(discovery): add distributed source lease lifecycle`) was pushed to `origin/main`.
-- This remains an in-process callable service. No recurring scheduler, dedicated discovery worker, production runtime composition root, or transactional-outbox dispatcher is claimed as operational. No HTTP route or migration was added in Phase 2.5.4.
+- Subsequent Phase 2.5.5 and 2.5.6 work is documented below. No HTTP route or migration was added through Phase 2.5.6 Units 1–4.
+
+The 2.5.3 discovery implementation is an in-process service, not a scheduled job or HTTP endpoint. Phase 2.5.4 added lease coordination. Phase 2.5.5 subsequently added a shared composition helper and operator CLIs; these remain explicitly invoked. No dedicated discovery worker, recurring scheduler, or transactional-outbox dispatcher is operational.
+
+#### Phase 2.5.5 — Production composition (complete; `01b3ee9`, `f8ec267`, `e01bfdd`)
+
+- `backend/app/services/discovery_runtime.py` provides a shared runtime composition helper. `build_discovery_runtime()` constructs one `SourceExecutionLeaseService` and passes that exact instance to both `JobIngestionService` and `BoardDiscoveryService`. Importing the module performs no database I/O or engine creation; when no session factory is injected, `SessionLocal` is resolved lazily inside the builder. The helper contains no scheduler, worker, CLI, or API wiring.
+- `BoardDiscoveryService.preview_discovery()` performs a read-only eligibility preview. It inspects `JobSource` rows with SELECT queries only and never acquires, renews, validates, inspects, or releases a lease; never creates a run, starts a heartbeat, calls a connector, updates source health, or writes to the database. `eligible=true` means only that the source is currently active with complete board configuration; it does not establish lease availability or guarantee discovery success.
+- `backend/app/cli/discover.py` exposes the explicitly invoked one-shot discovery operator CLI. It requires exactly one scope (`SOURCE_UUID` or `--all`) and supports a strictly read-only `--dry-run`. Argument parsing and validation happen before loading database/runtime dependencies, and the shared SQLAlchemy engine is disposed at most once after execution starts.
+- Manual ATS URL ingestion and source-registry synchronization remain compatible and unchanged. Phase 2.5.5 added no HTTP route or migration.
+
+#### Phase 2.5.6 — Operational reliability (Units 1–4 complete; Unit 5 documentation in progress)
+
+**Unit 1 — BaseException-safe discovery lifecycle cleanup (`875e498`)**
+
+- The cleanup boundary starts before lease acquisition and preserves/re-raises the original `BaseException` unchanged. Cleanup closes posting admission, stops and boundedly joins the heartbeat, terminalizes a still-running `DiscoveryRun` through a guarded run-only update, and releases the exact grant only when heartbeat termination is confirmed. Cleanup is idempotent per lifecycle and never replaces the primary exception.
+- Every propagating `BaseException` is published with a machine-readable `DiscoveryCleanupDisposition` (`safe_to_dispose`, `disposal_blocked`, or `unknown`) attached as `discovery_cleanup_disposition` and retained as `last_cleanup_disposition`. Callers must not infer cleanup safety from exception text or notes.
+- The service maintains a registry of heartbeat threads it owns. `has_live_heartbeats()` fails closed (`True`) on operational liveness errors and propagates shutdown signals/other BaseExceptions rather than converting them to a liveness result. Lease tokens and secrets are never exposed in results, metadata, diagnostics, or cleanup issues.
+- The test-infrastructure commit `5a2e1d7` (`test: isolate SQLite test database`) is recorded separately and is not a functional unit.
+
+**Unit 2 — Graceful CLI shutdown (`ddcf865`)**
+
+- The discovery CLI installs SIGINT/SIGTERM handlers only after argument validation succeeds and only on the main thread. Installation is all-or-nothing with restoration of saved handlers on failure; if installation fails, runtime and database dependencies are not loaded. Handlers only record/raise `GracefulShutdown` (a `BaseException` carrying only the signal number) and perform no database work, cleanup, logging, or engine disposal.
+- The first shutdown signal is deferred while dependencies import and the engine reference is handed to the CLI, then raised into normal cleanup. Repeated signals during cleanup, disposal, or restoration are ignored. Exit codes are `130` for SIGINT/KeyboardInterrupt and `143` for SIGTERM.
+- The shared engine is disposed at most once and only when the cleanup disposition and a final `has_live_heartbeats()` check both confirm that no service-owned heartbeat may still be running. A live heartbeat, unknown/unconfirmed liveness, or a liveness-check failure skips disposal with a sanitized warning; an in-flight primary exception or signal outcome is preserved rather than masked.
+
+**Unit 3 — Stale DiscoveryRun reconciliation service (`0e1d164`)**
+
+- `DiscoveryRunReconciliationService.reconcile_stale_runs()` selects only `status == "running"` rows with strict `started_at < stale_before` (timezone-aware UTC cutoff), optional source filter, deterministic `(started_at, id)` ordering, and a bounded page size of 1–500 (default 100). Run age is used only to select candidates; it never by itself establishes abandonment.
+- Each candidate is processed in its own transaction with lock order `JobSource` -> `SourceExecutionLease` -> `DiscoveryRun`; PostgreSQL sessions apply local statement and lock timeouts. The service defers when lease state is missing, malformed, or unknown; when run fencing metadata is missing/invalid or the run's fencing generation is ahead of the lease generation; when a matching lease is active; or when a database timeout occurs. A run whose fencing generation is behind the current lease generation is superseded and may be reconciled even when a successor holds an active lease; a matching expired/released lease is eligible. A stale worker cannot overwrite a successor execution.
+- Eligible candidates receive a guarded update requiring the row still to be `status == "running"` before changing it to `status == "failed"` with sanitized reconciliation metadata. The guarded running-status update and its rechecks prevent already-terminal or changed rows from being reconciled again. Reconciliation never releases a lease and never updates `JobSource` health.
+
+**Unit 4 — One-shot reconciliation CLI (`154663c`)**
+
+- `backend/app/cli/reconcile_runs.py` requires exactly one scope (`SOURCE_UUID` or `--all`) and a timezone-aware ISO-8601 `--stale-before` timestamp normalized to UTC. It accepts optional `--limit` (default 100, range 1–500) and a paired cursor (`--cursor-started-at` with `--cursor-run-id`). Argument validation happens before database/service imports; the engine is disposed at most once.
+- The CLI prints one line per candidate, a summary with candidate/reconciled/deferred/skipped/failed counts, and a `next_cursor` line for any non-empty candidate page, even when that page contains fewer records than the requested limit. The next manually requested page may therefore be empty; the operator should follow the emitted cursor when continuing pagination but must not interpret its presence as proof that another non-empty page exists. It processes at most one bounded page per invocation and never loops automatically; fetching the next page requires a manual invocation with the emitted cursor.
+- Exit codes are `0` (no failed or deferred candidates, including empty/skipped-only), `1` (failed candidates, unexpected error, or disposal failure), `2` (argument/usage error), `3` (deferred candidates with no failures), and `130` (KeyboardInterrupt).
+
+**Explicit operational limitation:** a live heartbeat can continue renewing a source lease even when the main execution thread is stuck. That lease remains active, so reconciliation defers the matching run; it must not reclaim that lease or claim the execution is dead. There is no automatic recovery mechanism for live-but-stuck executions. Reconciliation is an operator-triggered, state-changing CLI operation that can mark eligible stale running records failed; it is not a scheduler, automatic retry loop, or automatic pagination worker.
+
+**Verification:** latest user-reported regression results are recorded in Current Project Status above (full backend: 1,100 passed, 0 failed, 0 skipped, 20 non-fatal warnings; focused Unit 4: 60 passed, 0 failed, 0 skipped, 3 non-fatal warnings; isolated `jobsprint_test`). The documentation assistant did not execute these tests. No HTTP route, model, or migration was added by Units 1–4; migration head remains `0007`.
+
+#### Operator CLI usage (Phase 2.5.5–2.5.6)
+
+Run these commands from the repository environment; replace UUID/timestamp placeholders and use only approved sources. No credentials or tokens are accepted as arguments. Exit-code summaries follow the examples.
+
+Discovery (`app.cli.discover`) is one-shot. Without `--dry-run`, it may acquire a lease, create a `DiscoveryRun`, fetch the board, and persist postings; `--dry-run` is a strictly read-only eligibility preview.
+
+```bash
+# Single source (read/write discovery invocation)
+docker compose exec backend python -m app.cli.discover <SOURCE_UUID>
+
+# All eligible active sources
+docker compose exec backend python -m app.cli.discover --all
+
+# Read-only eligibility previews (no lease, run, fetch, or database write)
+docker compose exec backend python -m app.cli.discover <SOURCE_UUID> --dry-run
+docker compose exec backend python -m app.cli.discover --all --dry-run
+```
+
+Discovery exit codes: `0` success/empty/dry-run; `1` failed result, cleanup/finalization error, disposal failure, or unexpected runtime error; `2` argument/usage error; `3` partial result without failure/cleanup error; `4` single AlreadyLeased skip or non-empty batch where all sources were skipped; `5` missing/not-discoverable source or single inactive/not-found skip; `130` SIGINT/KeyboardInterrupt; `143` SIGTERM.
+
+Reconciliation (`app.cli.reconcile_runs`) is an **operator-triggered state-changing** operation. It can mark eligible stale running `DiscoveryRun` rows as failed. It never releases leases, never updates source health, and never automatically processes the next page.
+
+```bash
+# Single source
+docker compose exec backend python -m app.cli.reconcile_runs <SOURCE_UUID> --stale-before 2026-12-21T10:00:00Z
+
+# All sources with an explicit page limit
+docker compose exec backend python -m app.cli.reconcile_runs --all --stale-before 2026-12-21T10:00:00Z --limit 100
+```
+
+`--stale-before` is mandatory and must include a timezone offset or `Z`; it is normalized to UTC. `--limit` defaults to 100 and accepts 1–500. The CLI emits a `next_cursor started_at=... run_id=...` line for any non-empty candidate page, even when fewer than `--limit` records were returned; the next manually requested page may therefore be empty. To continue pagination, pass that emitted cursor with the same scope/cutoff and the paired cursor arguments, without treating cursor presence as proof that another non-empty page exists:
+
+```bash
+docker compose exec backend python -m app.cli.reconcile_runs --all --stale-before 2026-12-21T10:00:00Z --limit 100 --cursor-started-at 2026-12-21T09:59:58.123456+00:00 --cursor-run-id <NEXT_RUN_UUID>
+```
+
+Reconciliation exit codes: `0` no failed or deferred candidates (including empty and skipped-only); `1` failed candidate, unexpected error, or disposal failure; `2` argument/usage error; `3` deferred candidate(s) with no failures; `130` KeyboardInterrupt.
 
 ## Technology Stack
 
@@ -379,13 +466,17 @@ JobSprint/
 │   ├── alembic/versions/       # migrations 0001 through 0007
 │   ├── app/
 │   │   ├── api/v1/             # auth, profile/resume, and jobs routes
-│   │   ├── cli/                # source-registry synchronization CLI
+│   │   ├── cli/                # source-registry, discovery, and reconciliation CLIs
 │   │   ├── core/               # settings, security, database session
 │   │   ├── models/             # user, profile, resume, job, geographic models
 │   │   └── services/
 │   │       ├── connectors/     # Greenhouse, Lever, Ashby ATS adapters
 │   │       ├── geonames/       # manifest, readers, parsers, importers/audits
 │   │       ├── board_discovery_service.py
+│   │       ├── discovery_runtime.py
+│   │       ├── discovery_run_reconciliation_service.py
+│   │       ├── source_execution_lease_service.py
+│   │       ├── source_lease_heartbeat.py
 │   │       ├── source_registry.py
 │   │       ├── job_ingestion_service.py
 │   │       ├── job_normalizer.py
@@ -485,8 +576,11 @@ docker compose exec backend sh -c 'JOBSPRINT_TEST_DATABASE_URL="${DATABASE_URL%/
 # Focused ATS connector and URL resolver tests
 docker compose exec backend pytest tests/test_ashby_connector.py tests/test_greenhouse_connector.py tests/test_lever_connector.py tests/test_job_url_resolver.py -v
 
-# Phase 2.5.3–2.5.4 lease / heartbeat / discovery regression (PostgreSQL-gated tests enabled)
+# Phase 2.5.3–2.5.4 lease / heartbeat / discovery regression (historical selection; PostgreSQL-gated tests enabled)
 docker compose exec backend sh -c 'JOBSPRINT_TEST_DATABASE_URL="${DATABASE_URL%/*}/jobsprint_test" pytest -q tests/test_source_execution_lease_service.py tests/test_job_ingestion_service.py tests/test_board_discovery_service.py tests/test_source_lease_heartbeat.py tests/test_board_discovery_lifecycle.py tests/test_board_discovery_pg.py'
+
+# Phase 2.5.6 lifecycle cleanup / graceful CLI shutdown / reconciliation regression (PostgreSQL-gated tests enabled)
+docker compose exec backend sh -c 'JOBSPRINT_TEST_DATABASE_URL="${DATABASE_URL%/*}/jobsprint_test" pytest -q tests/test_board_discovery_base_exception_cleanup.py tests/test_board_discovery_cleanup_disposition.py tests/test_cli_discover.py tests/test_discovery_run_reconciliation_service.py tests/test_cli_reconcile_runs.py'
 
 # Source registry manifest validation (dry-run only; review manifest first)
 docker compose exec backend python -m app.cli.sync_sources --manifest data/sources/manifest.example.json --dry-run
@@ -501,9 +595,10 @@ git diff --cached --check
 
 ## Remaining Phase 2.5 Work
 
-- **Scheduling and runtime:** add a scheduler and dedicated worker execution path for the existing in-process `BoardDiscoveryService`; define cadence, deployment, concurrency, health checks, and operational observability. Phase 2.5.4 provides lease/heartbeat coordination inside an invocation, but no recurring polling or dedicated worker is running today.
+- **Scheduling and runtime:** add a scheduler and dedicated worker execution path for the existing in-process `BoardDiscoveryService`; define cadence, deployment, concurrency, health checks, and operational observability. Phase 2.5.5 provides a shared composition helper and manual discovery CLI; Phase 2.5.6 provides lifecycle cleanup, graceful CLI shutdown, and manual one-shot reconciliation. No recurring polling, Celery-based discovery execution, dedicated worker, or live-but-stuck execution recovery is running today.
 - **Transactional outbox:** implement the outbox producer/dispatcher lifecycle, delivery retries, idempotent consumers, and operational observability. The table exists, but no producer/dispatcher lifecycle is operational.
 - **Availability lifecycle:** define evidence-based posting verification and closure rules. A missed posting in one poll or a source outage must not automatically be treated as closed. Distinguish observed, stale/unverified, temporarily unavailable, and confirmed closed states; preserve `closed_at` until an explicit policy authorizes a transition.
+- **One-shot reconciliation and live-heartbeat limitation:** `reconcile_runs` is a manually invoked, state-changing operation that processes one bounded page and never automatically paginates, releases leases, or updates source health. A live heartbeat can keep renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease and must not reclaim it. There is no automatic recovery for live-but-stuck executions.
 - **Known-board boundary:** the first automated version polls a curated registry of known company boards. Discovering entirely new companies and locating their ATS boards automatically is a separate later capability.
 - **External ATS certification:** extend the single successful manual-ingestion smoke test to repeatable provider-specific board-fetch and discovery tests that account for rate limits and transient failures. Current automated tests use mocked provider responses; successful mocked tests are not broad live-provider certification.
 - **Phase 2.6 — Candidate-job matching and relevance ranking:** use confirmed candidate preferences/profile evidence and job attributes to explain why an opportunity is relevant. Do not merge job identities solely by `dedupe_key`.
