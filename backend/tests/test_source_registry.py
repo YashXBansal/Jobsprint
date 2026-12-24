@@ -7,10 +7,11 @@ create/drop). No network, no migrations, no seeding of the live database.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import time
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.models.job import JobSource
@@ -517,3 +518,186 @@ def test_sync_manifest_does_not_deactivate_absent_sources(db_session):
     }
     assert set(rows.keys()) == {"keep-me", "also-keep"}
     assert rows["also-keep"].is_active is True
+
+
+# ---------------------------------------------------------------------------
+# Dispatch eligibility timestamp lifecycle
+# ---------------------------------------------------------------------------
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _age_eligibility(db_session, source, old=None) -> datetime:
+    old = old or datetime(2020, 1, 1, tzinfo=timezone.utc)
+    source.dispatch_eligible_at = old
+    db_session.commit()
+    db_session.expire_all()
+    return _as_utc(db_session.get(JobSource, source.id).dispatch_eligible_at)
+
+
+def test_register_new_source_sets_recent_dispatch_eligible_at(db_session):
+    before = datetime.now(timezone.utc) - timedelta(seconds=5)
+    service = SourceRegistryService(db_session)
+    source, outcome = service.register_source(_reg(board_identifier="fresh"))
+    db_session.commit()
+    db_session.refresh(source)
+    after = datetime.now(timezone.utc) + timedelta(seconds=5)
+
+    assert outcome == "created"
+    assert source.dispatch_eligible_at is not None
+    assert before <= _as_utc(source.dispatch_eligible_at) <= after
+    assert source.failure_count == 0
+    assert source.last_checked_at is None
+    assert source.last_success_at is None
+
+
+def test_activation_refreshes_dispatch_eligible_at_and_preserves_health(
+    db_session,
+):
+    service = SourceRegistryService(db_session)
+    source, _ = service.register_source(
+        _reg(board_identifier="activate", is_active=False)
+    )
+    db_session.commit()
+    old = _age_eligibility(db_session, source)
+    source = db_session.get(JobSource, source.id)
+    source.failure_count = 3
+    source.last_checked_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    source.last_success_at = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    db_session.commit()
+
+    service.set_active("greenhouse", "global", "activate", True)
+    db_session.commit()
+    db_session.expire_all()
+    activated = db_session.get(JobSource, source.id)
+
+    assert activated.is_active is True
+    assert _as_utc(activated.dispatch_eligible_at) > old
+    assert activated.failure_count == 3
+    assert activated.last_checked_at is not None
+    assert activated.last_success_at is not None
+
+
+def test_reactivation_refreshes_dispatch_eligible_at(db_session):
+    service = SourceRegistryService(db_session)
+    source, _ = service.register_source(_reg(board_identifier="reactivate"))
+    db_session.commit()
+    service.set_active("greenhouse", "global", "reactivate", False)
+    db_session.commit()
+    old = _age_eligibility(db_session, source)
+
+    service.set_active("greenhouse", "global", "reactivate", True)
+    db_session.commit()
+    db_session.expire_all()
+    reactivated = db_session.get(JobSource, source.id)
+
+    assert reactivated.is_active is True
+    assert _as_utc(reactivated.dispatch_eligible_at) > old
+
+
+def test_manifest_registration_activation_refreshes_dispatch_eligible_at(
+    db_session,
+):
+    service = SourceRegistryService(db_session)
+    source, _ = service.register_source(
+        _reg(board_identifier="manifest", is_active=False)
+    )
+    db_session.commit()
+    old = _age_eligibility(db_session, source)
+
+    _, outcome = service.register_source(
+        _reg(board_identifier="manifest", is_active=True)
+    )
+    db_session.commit()
+    db_session.expire_all()
+    updated = db_session.get(JobSource, source.id)
+
+    assert outcome == "updated"
+    assert updated.is_active is True
+    assert _as_utc(updated.dispatch_eligible_at) > old
+
+
+def test_active_source_repair_refreshes_dispatch_eligible_at(db_session):
+    old = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    repaired = JobSource(
+        ats_provider="greenhouse",
+        api_region="global",
+        board_identifier="repair",
+        company_name="",
+        is_active=True,
+        failure_count=2,
+        dispatch_eligible_at=old,
+    )
+    db_session.add(repaired)
+    db_session.commit()
+    service = SourceRegistryService(db_session)
+
+    _, outcome = service.register_source(
+        _reg(board_identifier="repair", company_name="Repaired Corp")
+    )
+    db_session.commit()
+    db_session.expire_all()
+    row = db_session.get(JobSource, repaired.id)
+
+    assert outcome == "updated"
+    assert row.company_name == "Repaired Corp"
+    assert _as_utc(row.dispatch_eligible_at) > old
+    assert row.failure_count == 2
+
+
+def test_deactivation_and_metadata_change_do_not_reset_eligibility_time(
+    db_session,
+):
+    service = SourceRegistryService(db_session)
+    source, _ = service.register_source(
+        _reg(board_identifier="stable", company_name="Old Name")
+    )
+    db_session.commit()
+    aged = _age_eligibility(db_session, source)
+    source = db_session.get(JobSource, source.id)
+    source.failure_count = 5
+    db_session.commit()
+
+    service.set_active("greenhouse", "global", "stable", False)
+    db_session.commit()
+    db_session.expire_all()
+    deactivated = db_session.get(JobSource, source.id)
+    assert _as_utc(deactivated.dispatch_eligible_at) == aged
+
+    service.register_source(
+        _reg(
+            board_identifier="stable",
+            company_name="New Name",
+            careers_url="https://example.com/careers",
+        )
+    )
+    db_session.commit()
+    db_session.expire_all()
+    updated = db_session.get(JobSource, source.id)
+
+    assert updated.company_name == "New Name"
+    assert _as_utc(updated.dispatch_eligible_at) == aged
+    assert updated.failure_count == 5
+
+
+@pytest.mark.pg
+def test_pg_registration_uses_clock_timestamp_not_transaction_start(
+    pg_test_session_factory,
+):
+    session = pg_test_session_factory()
+    try:
+        with session.begin():
+            tx_now = session.execute(select(func.now())).scalar_one()
+            time.sleep(0.02)
+            source, outcome = SourceRegistryService(session).register_source(
+                _reg(board_identifier="pg-clock")
+            )
+            assert outcome == "created"
+            assert source.dispatch_eligible_at is not None
+            assert source.dispatch_eligible_at > tx_now
+    finally:
+        session.close()

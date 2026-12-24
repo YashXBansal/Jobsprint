@@ -18,6 +18,12 @@ class JobSource(Base, UUIDMixin, TimestampMixin):
     careers_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     api_region: Mapped[str] = mapped_column(String(20), nullable=False, server_default="global", default="global")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Database-clock timestamp when this source became dispatch-eligible.
+    # No application-clock Python default: the database server default covers
+    # direct inserts, and registry lifecycle transitions refresh it using DB time.
+    dispatch_eligible_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
     last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -25,12 +31,16 @@ class JobSource(Base, UUIDMixin, TimestampMixin):
     postings = relationship("JobSourcePosting", back_populates="source", passive_deletes="all")
     discovery_runs = relationship("DiscoveryRun", back_populates="source", passive_deletes="all")
     lease = relationship("SourceExecutionLease", back_populates="source", uselist=False, passive_deletes="all")
+    dispatch_claim = relationship(
+        "SourceDispatchClaim", back_populates="source", uselist=False, passive_deletes="all"
+    )
 
     __table_args__ = (
         UniqueConstraint("ats_provider", "api_region", "board_identifier", name="uq_job_source_provider_region_board"),
         CheckConstraint("board_identifier IS NOT NULL OR careers_url IS NOT NULL", name="ck_job_source_identifier_or_url"),
         CheckConstraint("failure_count >= 0", name="ck_job_sources_failure_count"),
         Index("ix_job_sources_active", "is_active"),
+        Index("ix_job_sources_active_dispatch_eligible", "is_active", "dispatch_eligible_at"),
         Index("ix_job_sources_company_name", "company_name"),
         Index("ix_job_sources_ats_provider", "ats_provider"),
         Index(
@@ -199,6 +209,86 @@ class SourceExecutionLease(Base):
             name="ck_source_lease_state",
         ),
         Index("ix_source_execution_leases_expires_at", "lease_expires_at"),
+    )
+
+
+class SourceDispatchClaim(Base):
+    __tablename__ = "source_dispatch_claims"
+
+    source_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("job_sources.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    dispatcher_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    claim_token: Mapped[str] = mapped_column(String(128), nullable=False)
+    batch_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    dispatch_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reservation_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    authorization_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    released_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    source = relationship("JobSource", back_populates="dispatch_claim")
+
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('active', 'consumed', 'released')",
+            name="ck_source_dispatch_claim_state",
+        ),
+        CheckConstraint(
+            "(state = 'active' AND consumed_at IS NULL AND released_at IS NULL) OR "
+            "(state = 'consumed' AND consumed_at IS NOT NULL AND released_at IS NULL) OR "
+            "(state = 'released' AND released_at IS NOT NULL AND consumed_at IS NULL)",
+            name="ck_source_dispatch_claim_state_consistency",
+        ),
+        CheckConstraint(
+            "dispatch_version >= 1",
+            name="ck_source_dispatch_claim_version_positive",
+        ),
+        CheckConstraint(
+            "reservation_expires_at > claimed_at",
+            name="ck_source_dispatch_claim_reservation_after_claim",
+        ),
+        CheckConstraint(
+            "authorization_expires_at >= reservation_expires_at",
+            name="ck_source_dispatch_claim_authorization_after_reservation",
+        ),
+        CheckConstraint(
+            "published_at IS NULL OR published_at >= claimed_at",
+            name="ck_source_dispatch_claim_published_after_claim",
+        ),
+        CheckConstraint(
+            "consumed_at IS NULL OR consumed_at >= claimed_at",
+            name="ck_source_dispatch_claim_consumed_after_claim",
+        ),
+        CheckConstraint(
+            "released_at IS NULL OR released_at >= claimed_at",
+            name="ck_source_dispatch_claim_released_after_claim",
+        ),
+        CheckConstraint(
+            "length(dispatcher_id) > 0",
+            name="ck_source_dispatch_claim_dispatcher_nonblank",
+        ),
+        CheckConstraint(
+            "length(claim_token) > 0",
+            name="ck_source_dispatch_claim_token_nonblank",
+        ),
+        Index("ix_source_dispatch_claims_authorization_expires_at", "authorization_expires_at"),
+        Index("ix_source_dispatch_claims_reservation_expires_at", "reservation_expires_at"),
+        Index("ix_source_dispatch_claims_rotation", "claimed_at", "source_id"),
     )
 
 

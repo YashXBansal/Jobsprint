@@ -39,6 +39,14 @@ _SAFE_RESULT_TOKENS = frozenset(
         "CleanupFailed",
         "ConnectorValidationError",
         "DiscoveryRunCreationOutcomeUnknown",
+        "DispatchClaimExpired",
+        "DispatchClaimLost",
+        "DispatchClaimSuperseded",
+        "DispatchConsumed",
+        "DispatchConsumeFailed",
+        "DispatchConsumeOutcomeUnknown",
+        "DispatchConsumeTimeout",
+        "DispatchReleaseFailed",
         "HeartbeatFailed",
         "HeartbeatThreadAlive",
         "Interrupted",
@@ -170,10 +178,11 @@ def _build_summary(
 class DiscoveryWorkerBoundary:
     """Process-local lazy runtime owner that executes one source at a time."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, dispatch_service: Any = None) -> None:
         self._state_lock = threading.Lock()
         self._execution_lock = threading.Lock()
         self._runtime: Any = None
+        self._dispatch_service: Any = dispatch_service
         self._fail_closed_reason: Optional[str] = None
 
     @property
@@ -207,18 +216,80 @@ class DiscoveryWorkerBoundary:
                 "Discovery worker boundary is already executing a source."
             )
         try:
-            with self._state_lock:
-                if self._fail_closed_reason is not None:
-                    raise DiscoveryWorkerUnavailableError(
-                        "Discovery worker runtime is unavailable after unsafe "
-                        "or unknown cleanup; process replacement is required."
-                    )
-                runtime = self._runtime
-            if runtime is None:
-                runtime = self._build_runtime()
+            runtime = self._acquire_runtime()
             service = runtime.discovery_service
             try:
                 result = service.discover_source(normalized_source_id)
+            except BaseException as exc:
+                self._record_base_exception_state(service, exc)
+                raise
+            summary = _build_summary(normalized_source_id, result)
+            try:
+                liveness = self._heartbeat_liveness(service)
+            except BaseException:
+                self._mark_failed_closed("heartbeat_liveness_unknown")
+                raise
+            if liveness == "live":
+                self._mark_failed_closed("heartbeat_live")
+            elif liveness != "clear":
+                self._mark_failed_closed("heartbeat_liveness_unknown")
+            return summary
+        finally:
+            self._execution_lock.release()
+
+    def execute_dispatch(
+        self,
+        source_id: object,
+        claim_token: object,
+        dispatch_version: int,
+        dispatch_service: Any = None,
+    ) -> DiscoveryExecutionSummary:
+        """Execute one claim-authorized discovery attempt.
+
+        The caller must pass the explicit matching ``dispatch_version``. The
+        claim token is required for the dispatch handoff but is never included
+        in summaries, error messages, or logs. Runtime construction, the
+        process-local execution lock, and fail-closed cleanup/liveness behavior
+        are identical to ``execute_source``.
+        """
+        normalized_source_id = normalize_source_id(source_id)
+        if not isinstance(claim_token, str) or not claim_token.strip():
+            raise ValueError("claim_token must be a non-empty string.")
+        if (
+            isinstance(dispatch_version, bool)
+            or not isinstance(dispatch_version, int)
+            or dispatch_version < 1
+        ):
+            raise ValueError("dispatch_version must be a positive integer.")
+        resolved_dispatch_service = (
+            dispatch_service
+            if dispatch_service is not None
+            else self._dispatch_service
+        )
+        if resolved_dispatch_service is None:
+            raise ValueError("dispatch_service is required for execute_dispatch.")
+
+        with self._state_lock:
+            if self._fail_closed_reason is not None:
+                raise DiscoveryWorkerUnavailableError(
+                    "Discovery worker runtime is unavailable after unsafe "
+                    "or unknown cleanup; process replacement is required."
+                )
+
+        if not self._execution_lock.acquire(blocking=False):
+            raise DiscoveryWorkerBusyError(
+                "Discovery worker boundary is already executing a source."
+            )
+        try:
+            runtime = self._acquire_runtime()
+            service = runtime.discovery_service
+            try:
+                result = service.discover_claimed_source(
+                    normalized_source_id,
+                    claim_token,
+                    dispatch_version,
+                    dispatch_service=resolved_dispatch_service,
+                )
             except BaseException as exc:
                 self._record_base_exception_state(service, exc)
                 raise
@@ -264,6 +335,19 @@ class DiscoveryWorkerBoundary:
             return False
         with self._state_lock:
             return self._fail_closed_reason is None
+
+    def _acquire_runtime(self) -> Any:
+        """Return the boundary's single runtime, building it lazily if needed."""
+        with self._state_lock:
+            if self._fail_closed_reason is not None:
+                raise DiscoveryWorkerUnavailableError(
+                    "Discovery worker runtime is unavailable after unsafe "
+                    "or unknown cleanup; process replacement is required."
+                )
+            runtime = self._runtime
+        if runtime is None:
+            runtime = self._build_runtime()
+        return runtime
 
     def _build_runtime(self) -> Any:
         from app.services.discovery_runtime import build_discovery_runtime
@@ -428,6 +512,25 @@ def execute_discovery_source(source_id: object) -> DiscoveryExecutionSummary:
     return _DEFAULT_BOUNDARY.execute_source(source_id)
 
 
+def execute_discovery_dispatch(
+    source_id: object,
+    claim_token: object,
+    dispatch_version: int,
+    dispatch_service: Any = None,
+) -> DiscoveryExecutionSummary:
+    """Process-wide boundary entry point for one claimed dispatch attempt."""
+    return _DEFAULT_BOUNDARY.execute_dispatch(
+        source_id,
+        claim_token,
+        dispatch_version,
+        dispatch_service=dispatch_service,
+    )
+
+
+# Concise alias retained for symmetry with ``execute_source``.
+execute_dispatch_source = execute_discovery_dispatch
+
+
 __all__ = [
     "CLEANUP_DISPOSITION_ATTRIBUTE",
     "DiscoveryExecutionSummary",
@@ -435,6 +538,8 @@ __all__ = [
     "DiscoveryWorkerBusyError",
     "DiscoveryWorkerUnavailableError",
     "InvalidDiscoverySourceIdError",
+    "execute_discovery_dispatch",
     "execute_discovery_source",
+    "execute_dispatch_source",
     "normalize_source_id",
 ]

@@ -79,6 +79,7 @@ class _FakeDiscoveryService:
     ):
         self._outcomes = list(outcomes)
         self.calls = []
+        self.dispatch_calls = []
         self._live_heartbeats = live_heartbeats
         self._last_disposition = last_disposition
         self._blocking_event = blocking_event
@@ -102,6 +103,17 @@ class _FakeDiscoveryService:
             self._blocking_event.set()
             if not self._release_event.wait(timeout=5):
                 raise AssertionError("test release event was not set")
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def discover_claimed_source(
+        self, source_id, claim_token, dispatch_version, dispatch_service=None
+    ):
+        self.dispatch_calls.append(
+            (source_id, claim_token, dispatch_version, dispatch_service)
+        )
         outcome = self._outcomes.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -848,3 +860,257 @@ def test_may_dispose_engine_is_false_without_runtime_and_requires_clear_liveness
     assert unknown_boundary.may_dispose_engine() is False
     assert unknown_boundary.fail_closed is True
     assert unknown_boundary.fail_closed_reason == "heartbeat_liveness_unknown"
+
+
+# ---------------------------------------------------------------------------
+# Dispatch-aware worker entry
+# ---------------------------------------------------------------------------
+
+
+def test_execute_dispatch_requires_explicit_version(monkeypatch):
+    source_id = uuid.uuid4()
+    service = _FakeDiscoveryService([_result(source_id)])
+    builder_calls = _install_builder(monkeypatch, _FakeRuntime(service))
+    boundary = DiscoveryWorkerBoundary()
+    marker = object()
+
+    for bad_version in (None, True, 0, -1, "1"):
+        with pytest.raises(ValueError, match="dispatch_version"):
+            boundary.execute_dispatch(
+                source_id,
+                "claim-token",
+                bad_version,  # type: ignore[arg-type]
+                dispatch_service=marker,
+            )
+    with pytest.raises(TypeError):
+        boundary.execute_dispatch(  # type: ignore[call-arg]
+            source_id, "claim-token"
+        )
+    with pytest.raises(ValueError, match="claim_token"):
+        boundary.execute_dispatch(source_id, "   ", 1, dispatch_service=marker)
+    with pytest.raises(ValueError, match="dispatch_service is required"):
+        boundary.execute_dispatch(source_id, "claim-token", 1)
+    with pytest.raises(InvalidDiscoverySourceIdError):
+        boundary.execute_dispatch("not-a-uuid", "claim-token", 1, dispatch_service=marker)
+
+    assert builder_calls == []
+    assert boundary.has_runtime is False
+    assert service.dispatch_calls == []
+
+
+def test_execute_dispatch_routes_token_version_and_redacts_token(monkeypatch):
+    source_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    claim_token = "claim-secret-token-123"
+    result = _result(
+        source_id,
+        status="completed",
+        run_id=run_id,
+        error=f"DispatchClaimExpired; token={claim_token}",
+        cleanup_error=f"DispatchReleaseFailed; raw={claim_token}",
+    )
+    service = _FakeDiscoveryService([result])
+    builder_calls = _install_builder(monkeypatch, _FakeRuntime(service))
+    dispatch_marker = object()
+    boundary = DiscoveryWorkerBoundary()
+
+    summary = boundary.execute_dispatch(
+        f"  {source_id}  ",
+        claim_token,
+        2,
+        dispatch_service=dispatch_marker,
+    )
+
+    assert builder_calls == [True]
+    assert service.dispatch_calls == [(source_id, claim_token, 2, dispatch_marker)]
+    assert summary.source_id == source_id
+    assert summary.run_id == run_id
+    assert summary.status == "completed"
+    assert summary.error == "DispatchClaimExpired; DiscoveryError"
+    assert summary.cleanup_error == "DispatchReleaseFailed; DiscoveryError"
+    rendered = f"{summary!r} {summary}"
+    assert claim_token not in rendered
+    assert "claim-secret-token" not in rendered
+    assert "token=" not in rendered
+    assert not hasattr(summary, "claim_token")
+    assert not hasattr(summary, "ats_provider")
+    assert not hasattr(summary, "board_identifier")
+
+
+def test_execute_dispatch_preserves_safe_dispatch_result_tokens(monkeypatch):
+    source_id = uuid.uuid4()
+    safe_tokens = (
+        "DispatchClaimExpired",
+        "DispatchClaimLost",
+        "DispatchClaimSuperseded",
+        "DispatchConsumed",
+        "DispatchConsumeFailed",
+        "DispatchConsumeOutcomeUnknown",
+        "DispatchConsumeTimeout",
+        "DispatchReleaseFailed",
+    )
+    result = _result(
+        source_id,
+        status="skipped",
+        error="; ".join(safe_tokens + ("raw-secret-token",)),
+        cleanup_error="DispatchReleaseFailed",
+    )
+    service = _FakeDiscoveryService([result])
+    _install_builder(monkeypatch, _FakeRuntime(service))
+    boundary = DiscoveryWorkerBoundary()
+
+    summary = boundary.execute_dispatch(
+        source_id, "claim-token", 1, dispatch_service=object()
+    )
+
+    assert summary.status == "skipped"
+    assert summary.error == "; ".join(safe_tokens + ("DiscoveryError",))
+    assert summary.cleanup_error == "DispatchReleaseFailed"
+    assert "raw-secret-token" not in repr(summary)
+    assert "claim-token" not in repr(summary)
+
+
+def test_execute_dispatch_lazily_builds_and_caches_runtime(monkeypatch):
+    source_id = uuid.uuid4()
+    service = _FakeDiscoveryService([_result(source_id)])
+    runtime = _FakeRuntime(service)
+    builder_calls = _install_builder(monkeypatch, runtime)
+    boundary = DiscoveryWorkerBoundary()
+    dispatch_marker = object()
+
+    assert boundary.has_runtime is False
+    assert builder_calls == []
+
+    summary = boundary.execute_dispatch(
+        source_id, "claim-token", 1, dispatch_service=dispatch_marker
+    )
+
+    assert builder_calls == [True]
+    assert boundary.has_runtime is True
+    assert boundary._runtime is runtime
+    assert boundary.may_dispose_engine() is True
+    assert summary.source_id == source_id
+    assert service.dispatch_calls == [
+        (source_id, "claim-token", 1, dispatch_marker)
+    ]
+
+
+def test_second_execute_dispatch_reuses_cached_runtime(monkeypatch):
+    source_id = uuid.uuid4()
+    service = _FakeDiscoveryService([_result(source_id), _result(source_id)])
+    runtime = _FakeRuntime(service)
+    builder_calls = _install_builder(monkeypatch, runtime)
+    boundary = DiscoveryWorkerBoundary()
+    dispatch_marker = object()
+
+    boundary.execute_dispatch(
+        source_id, "claim-token-1", 1, dispatch_service=dispatch_marker
+    )
+    cached_runtime = boundary._runtime
+    boundary.execute_dispatch(
+        source_id, "claim-token-2", 2, dispatch_service=dispatch_marker
+    )
+
+    assert builder_calls == [True]
+    assert boundary._runtime is runtime
+    assert boundary._runtime is cached_runtime
+    assert len(service.dispatch_calls) == 2
+    assert boundary.has_runtime is True
+
+
+def test_two_execute_dispatch_calls_build_runtime_once(monkeypatch):
+    source_id = uuid.uuid4()
+    service = _FakeDiscoveryService([_result(source_id), _result(source_id)])
+    runtime = _FakeRuntime(service)
+    calls = []
+
+    def builder():
+        calls.append("built")
+        return runtime
+
+    monkeypatch.setattr(runtime_module, "build_discovery_runtime", builder)
+    boundary = DiscoveryWorkerBoundary()
+    dispatch_marker = object()
+
+    boundary.execute_dispatch(
+        source_id, "claim-token-1", 1, dispatch_service=dispatch_marker
+    )
+    boundary.execute_dispatch(
+        source_id, "claim-token-2", 2, dispatch_service=dispatch_marker
+    )
+
+    assert calls == ["built"]
+    assert boundary._runtime is runtime
+
+
+def test_execute_source_and_execute_dispatch_share_cached_runtime(monkeypatch):
+    source_id = uuid.uuid4()
+    service = _FakeDiscoveryService([_result(source_id), _result(source_id)])
+    runtime = _FakeRuntime(service)
+    builder_calls = _install_builder(monkeypatch, runtime)
+    boundary = DiscoveryWorkerBoundary()
+    dispatch_marker = object()
+
+    boundary.execute_source(source_id)
+    assert boundary._runtime is runtime
+    boundary.execute_dispatch(
+        source_id, "claim-token", 3, dispatch_service=dispatch_marker
+    )
+
+    assert builder_calls == [True]
+    assert boundary._runtime is runtime
+    assert boundary.has_runtime is True
+    assert service.calls == [source_id]
+    assert service.dispatch_calls == [
+        (source_id, "claim-token", 3, dispatch_marker)
+    ]
+
+
+def test_execute_dispatch_fail_closed_state_remains_unchanged(monkeypatch):
+    source_id = uuid.uuid4()
+    service = _FakeDiscoveryService([_result(source_id)])
+    runtime = _FakeRuntime(service)
+    builder_calls = _install_builder(monkeypatch, runtime)
+    boundary = DiscoveryWorkerBoundary()
+    dispatch_marker = object()
+    service._live_heartbeats = True
+
+    summary = boundary.execute_dispatch(
+        source_id, "claim-token", 1, dispatch_service=dispatch_marker
+    )
+
+    assert summary.source_id == source_id
+    assert boundary.has_runtime is True
+    assert boundary.fail_closed is True
+    assert boundary.fail_closed_reason == "heartbeat_live"
+    assert boundary.may_dispose_engine() is False
+    with pytest.raises(DiscoveryWorkerUnavailableError):
+        boundary.execute_dispatch(
+            source_id, "claim-token", 2, dispatch_service=dispatch_marker
+        )
+    assert builder_calls == [True]
+    assert len(service.dispatch_calls) == 1
+
+
+def test_execute_dispatch_base_exception_marks_boundary_fail_closed(monkeypatch):
+    source_id = uuid.uuid4()
+    service = _FakeDiscoveryService([RuntimeError("dispatch failure")])
+    runtime = _FakeRuntime(service)
+    builder_calls = _install_builder(monkeypatch, runtime)
+    boundary = DiscoveryWorkerBoundary()
+    dispatch_marker = object()
+
+    with pytest.raises(RuntimeError, match="dispatch failure"):
+        boundary.execute_dispatch(
+            source_id, "claim-token", 1, dispatch_service=dispatch_marker
+        )
+
+    assert builder_calls == [True]
+    assert boundary.has_runtime is True
+    assert boundary.fail_closed is True
+    assert boundary.fail_closed_reason == "cleanup_disposition_missing"
+    assert boundary.may_dispose_engine() is False
+    with pytest.raises(DiscoveryWorkerUnavailableError):
+        boundary.execute_dispatch(
+            source_id, "claim-token", 2, dispatch_service=dispatch_marker
+        )

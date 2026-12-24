@@ -45,7 +45,7 @@ Boundaries honored here:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable, Optional
 import logging
@@ -78,6 +78,16 @@ from app.services.source_execution_lease_service import (
     SourceLeaseLostError,
     SourceLeaseValidationError,
     TerminalFailureReason,
+)
+from app.services.source_dispatch_service import (
+    DISPATCH_CONSUME_OUTCOME_UNKNOWN,
+    ConsumeClaimOutcome,
+    SourceDispatchService,
+)
+from app.services.source_eligibility import (
+    normalized_preview_fields,
+    preview_eligibility_reason,
+    snapshot_from_source_row as shared_snapshot_from_source_row,
 )
 from app.services.source_lease_heartbeat import SourceLeaseHeartbeat
 
@@ -168,6 +178,13 @@ class _SourceSnapshot:
 
 
 @dataclass(frozen=True)
+class _DispatchContext:
+    dispatch_service: SourceDispatchService
+    claim_token: str = field(repr=False)
+    dispatch_version: int
+
+
+@dataclass(frozen=True)
 class DiscoveryCleanupDisposition:
     """Machine-readable outcome of the BaseException cleanup boundary.
 
@@ -229,6 +246,10 @@ class _DiscoveryLifecycleState:
         # that window, cleanup records an unknown-outcome token, never invents
         # a run id, and leaves the row for future reconciliation.
         self.run_creation_in_progress = False
+        # True when dispatch claim consumption may have committed without its
+        # acknowledgement reaching the caller. Cleanup must keep the exact
+        # execution lease for TTL expiry/reconciliation, never release it.
+        self.dispatch_consume_outcome_unknown = False
         self.heartbeat: Optional[SourceLeaseHeartbeat] = None
         self.heartbeat_stop_join_attempted = False
         self.heartbeat_stop_join_alive: Optional[bool] = None
@@ -312,56 +333,35 @@ class DiscoveryPreviewSummary:
 
 
 def _snapshot_from_source_row(row: JobSource) -> Optional[_SourceSnapshot]:
-    board = (row.board_identifier or "").strip()
-    provider = (row.ats_provider or "").strip().lower()
-    region = _normalize_api_region(row.api_region)
-    company = _clean_optional_str(row.company_name) or ""
-    if not board or not provider or not company:
+    shared = shared_snapshot_from_source_row(row)
+    if shared is None:
         return None
     return _SourceSnapshot(
-        source_id=row.id,
-        ats_provider=provider,
-        api_region=region,
-        board_identifier=board,
-        company_name=company,
+        source_id=shared.source_id,
+        ats_provider=shared.ats_provider,
+        api_region=shared.api_region,
+        board_identifier=shared.board_identifier,
+        company_name=shared.company_name,
     )
 
 
 def _preview_from_source_row(row: JobSource) -> SourceDiscoveryPreview:
-    """Build a static preview using the batch snapshot eligibility predicate."""
+    """Build a static preview using the shared eligibility predicate."""
     snapshot = _snapshot_from_source_row(row)
-    is_active = bool(row.is_active)
-
-    if snapshot is not None:
-        ats_provider: Optional[str] = snapshot.ats_provider
-        api_region: Optional[str] = snapshot.api_region
-        board_identifier: Optional[str] = snapshot.board_identifier
-        company_name: Optional[str] = snapshot.company_name
-    else:
-        ats_provider = _clean_optional_str(row.ats_provider)
-        if ats_provider is not None:
-            ats_provider = ats_provider.lower()
-        api_region = _normalize_api_region(row.api_region)
-        board_identifier = _clean_optional_str(row.board_identifier)
-        company_name = _clean_optional_str(row.company_name)
-
-    if not is_active:
-        eligible = False
-        reason: Optional[str] = "SourceInactive"
-    elif snapshot is None:
-        eligible = False
-        reason = "SourceNotDiscoverable"
-    else:
-        eligible = True
-        reason = None
-
+    (
+        ats_provider,
+        api_region,
+        board_identifier,
+        company_name,
+    ) = normalized_preview_fields(row)
+    eligible, reason = preview_eligibility_reason(row, snapshot=snapshot)
     return SourceDiscoveryPreview(
         source_id=row.id,
         ats_provider=ats_provider,
         api_region=api_region,
         board_identifier=board_identifier,
         company_name=company_name,
-        is_active=is_active,
+        is_active=bool(row.is_active),
         eligible=eligible,
         reason=reason,
     )
@@ -379,6 +379,7 @@ class BoardDiscoveryService:
         clock: Callable[[], datetime] = _utc_now,
         heartbeat_interval_seconds: Optional[float] = None,
         cleanup_margin_seconds: float = DEFAULT_HEARTBEAT_CLEANUP_MARGIN_SECONDS,
+        dispatch_service: Optional[SourceDispatchService] = None,
     ) -> None:
         if lease_service is None:
             raise ValueError("lease_service is required.")
@@ -415,6 +416,7 @@ class BoardDiscoveryService:
         self._session_factory = session_factory
         self._ingestion = ingestion_service
         self._lease_service = lease_service
+        self._dispatch_service = dispatch_service
         self._clock = clock
         self._heartbeat_interval_seconds = interval
         self._cleanup_margin_seconds = margin
@@ -458,6 +460,107 @@ class BoardDiscoveryService:
         snapshot = self._load_source_snapshot(source_id)
         batch_id = uuid.uuid4()
         return self._safe_discover_one(snapshot, batch_id)
+
+    def discover_claimed_source(
+        self,
+        source_id: uuid.UUID,
+        claim_token: str,
+        dispatch_version: int,
+        dispatch_service: Optional[SourceDispatchService] = None,
+    ) -> DiscoverySourceResult:
+        """Run one claim-authorized discovery attempt.
+
+        The caller must pass the explicit matching ``dispatch_version``. The
+        dispatch claim is consumed atomically with the ``DiscoveryRun``
+        insert in the same transaction (using the claim's ``batch_id`` and the
+        lease grant fencing version). ``published_at`` is never consulted.
+        The claim token is hidden from repr/logs/run metadata and is only
+        passed to the dispatch service.
+        """
+        if not isinstance(source_id, uuid.UUID):
+            raise TypeError("source_id must be a uuid.UUID.")
+        if not isinstance(claim_token, str) or not claim_token.strip():
+            raise ValueError("claim_token must be a non-empty string.")
+        if (
+            isinstance(dispatch_version, bool)
+            or not isinstance(dispatch_version, int)
+            or dispatch_version < 1
+        ):
+            raise ValueError("dispatch_version must be a positive integer.")
+        if dispatch_service is None:
+            dispatch_service = self._dispatch_service
+        if dispatch_service is None:
+            raise ValueError("dispatch_service is required for claimed discovery.")
+        context = _DispatchContext(
+            dispatch_service=dispatch_service,
+            claim_token=claim_token,
+            dispatch_version=dispatch_version,
+        )
+        try:
+            snapshot = self._load_source_snapshot(source_id)
+        except DiscoverySourceNotFoundError:
+            self._release_claim_safely(context, source_id)
+            return self._make_dispatch_skip_result(
+                source_id, "SourceNotFound", provider="", region="", board="", company=""
+            )
+        except SourceNotDiscoverableError:
+            self._release_claim_safely(context, source_id)
+            return self._make_dispatch_skip_result(
+                source_id,
+                "SourceNotDiscoverable",
+                provider="",
+                region="",
+                board="",
+                company="",
+            )
+        batch_id = uuid.uuid4()
+        return self._safe_discover_one(
+            snapshot, batch_id, dispatch_context=context
+        )
+
+    def _release_claim_safely(
+        self,
+        context: _DispatchContext,
+        source_id: uuid.UUID,
+    ) -> None:
+        """Best-effort conditional claim release for deterministic skips."""
+        try:
+            context.dispatch_service.release_claim(
+                source_id,
+                context.claim_token,
+                context.dispatch_version,
+            )
+        except Exception:
+            logger.warning(
+                "Conditional dispatch claim release failed for source %s",
+                source_id,
+            )
+
+    @staticmethod
+    def _make_dispatch_skip_result(
+        source_id: uuid.UUID,
+        error_token: str,
+        *,
+        provider: str,
+        region: str,
+        board: str,
+        company: str,
+    ) -> DiscoverySourceResult:
+        return DiscoverySourceResult(
+            source_id=source_id,
+            ats_provider=provider,
+            api_region=region,
+            board_identifier=board,
+            company_name=company,
+            run_id=None,
+            status="skipped",
+            fetched=0,
+            inserted=0,
+            updated=0,
+            skipped=0,
+            failed=0,
+            error=error_token,
+        )
 
     def discover_active_sources(self) -> BoardDiscoverySummary:
         batch_id = uuid.uuid4()
@@ -658,9 +761,17 @@ class BoardDiscoveryService:
         self,
         snapshot: _SourceSnapshot,
         batch_id: uuid.UUID,
+        *,
+        dispatch_context: Optional[_DispatchContext] = None,
     ) -> DiscoverySourceResult:
         try:
-            return self._discover_one_source(snapshot, batch_id)
+            if dispatch_context is None:
+                return self._discover_one_source(snapshot, batch_id)
+            return self._discover_one_source(
+                snapshot,
+                batch_id,
+                dispatch_context=dispatch_context,
+            )
         except Exception as exc:
             logger.warning(
                 "Unexpected board discovery failure for source %s: %s",
@@ -723,6 +834,8 @@ class BoardDiscoveryService:
         self,
         snapshot: _SourceSnapshot,
         batch_id: uuid.UUID,
+        *,
+        dispatch_context: Optional[_DispatchContext] = None,
     ) -> DiscoverySourceResult:
         # The BaseException boundary starts before acquisition so there is no
         # gap after a returned outcome is assigned. If acquire itself raises a
@@ -746,6 +859,16 @@ class BoardDiscoveryService:
                 )
 
             if outcome.status in _ACQUIRE_SKIPPED_ERRORS:
+                if dispatch_context is not None and outcome.status in (
+                    "source_inactive",
+                    "source_not_found",
+                ):
+                    # Deterministic skip: release the claim conditionally.
+                    # AlreadyLeased and transient failures leave the claim for
+                    # the legitimate delivery or expiry handling.
+                    self._release_claim_safely(
+                        dispatch_context, snapshot.source_id
+                    )
                 return self._make_result(
                     snapshot,
                     run_id=None,
@@ -775,7 +898,11 @@ class BoardDiscoveryService:
                 )
 
             lifecycle = _DiscoveryLifecycleState(snapshot, grant)
-            return self._run_leased_lifecycle(lifecycle, batch_id)
+            return self._run_leased_lifecycle(
+                lifecycle,
+                batch_id,
+                dispatch_context=dispatch_context,
+            )
         except BaseException as exc:
             try:
                 if lifecycle is not None:
@@ -823,6 +950,8 @@ class BoardDiscoveryService:
         self,
         lifecycle: _DiscoveryLifecycleState,
         batch_id: uuid.UUID,
+        *,
+        dispatch_context: Optional[_DispatchContext] = None,
     ) -> DiscoverySourceResult:
         snapshot = lifecycle.snapshot
         grant = lifecycle.grant
@@ -834,25 +963,35 @@ class BoardDiscoveryService:
                 # fetch with a mismatched identity; finalize as a failed
                 # SourceConfigurationChanged run without health updates.
                 lifecycle.run_creation_in_progress = True
-                run_id = self._create_running_run(
-                    snapshot.source_id,
-                    batch_id,
-                    fencing_version=grant.fencing_version,
-                )
-                lifecycle.run_id = run_id
-                lifecycle.run_creation_in_progress = False
-                if run_id is None:
-                    return self._apply_release(
-                        grant,
-                        False,
-                        self._make_result(
-                            snapshot,
-                            run_id=None,
-                            status="failed",
-                            error="RunCreationFailed",
-                        ),
-                        lifecycle=lifecycle,
+                if dispatch_context is not None:
+                    run_id, consume_failure = self._begin_dispatch_run(
+                        snapshot,
+                        lifecycle,
+                        dispatch_context,
+                        fencing_version=grant.fencing_version,
                     )
+                    if consume_failure is not None:
+                        return consume_failure
+                else:
+                    run_id = self._create_running_run(
+                        snapshot.source_id,
+                        batch_id,
+                        fencing_version=grant.fencing_version,
+                    )
+                    lifecycle.run_id = run_id
+                    lifecycle.run_creation_in_progress = False
+                    if run_id is None:
+                        return self._apply_release(
+                            grant,
+                            False,
+                            self._make_result(
+                                snapshot,
+                                run_id=None,
+                                status="failed",
+                                error="RunCreationFailed",
+                            ),
+                            lifecycle=lifecycle,
+                        )
                 result = self._finalize_terminal_fallback(
                     snapshot=snapshot,
                     run_id=run_id,
@@ -881,25 +1020,35 @@ class BoardDiscoveryService:
             # grant only after heartbeat safety is confirmed, and leaves the
             # committed run row ``running`` for future reconciliation.
             lifecycle.run_creation_in_progress = True
-            run_id = self._create_running_run(
-                snapshot.source_id,
-                batch_id,
-                fencing_version=grant.fencing_version,
-            )
-            lifecycle.run_id = run_id
-            lifecycle.run_creation_in_progress = False
-            if run_id is None:
-                return self._apply_release(
-                    grant,
-                    False,
-                    self._make_result(
-                        snapshot,
-                        run_id=None,
-                        status="failed",
-                        error="RunCreationFailed",
-                    ),
-                    lifecycle=lifecycle,
+            if dispatch_context is not None:
+                run_id, consume_failure = self._begin_dispatch_run(
+                    snapshot,
+                    lifecycle,
+                    dispatch_context,
+                    fencing_version=grant.fencing_version,
                 )
+                if consume_failure is not None:
+                    return consume_failure
+            else:
+                run_id = self._create_running_run(
+                    snapshot.source_id,
+                    batch_id,
+                    fencing_version=grant.fencing_version,
+                )
+                lifecycle.run_id = run_id
+                lifecycle.run_creation_in_progress = False
+                if run_id is None:
+                    return self._apply_release(
+                        grant,
+                        False,
+                        self._make_result(
+                            snapshot,
+                            run_id=None,
+                            status="failed",
+                            error="RunCreationFailed",
+                        ),
+                        lifecycle=lifecycle,
+                    )
 
             heartbeat = self._make_heartbeat(grant)
             lifecycle.heartbeat = heartbeat
@@ -1493,9 +1642,19 @@ class BoardDiscoveryService:
             # row may already be committed; leave it for reconciliation and
             # never present this shutdown as clean.
             issues.append(CLEANUP_ISSUE_RUN_CREATION_OUTCOME_UNKNOWN)
+        if lifecycle.dispatch_consume_outcome_unknown:
+            # Dispatch claim consumption may have committed. Always record the
+            # dispatch-specific unknown disposition, never only a generic run
+            # creation unknown token.
+            issues.append(DISPATCH_CONSUME_OUTCOME_UNKNOWN)
 
         if heartbeat_alive:
             issues.append(_CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE)
+        elif lifecycle.dispatch_consume_outcome_unknown:
+            # The dispatch consume transaction may have committed. Keep the
+            # exact grant for TTL expiry / reconciliation; do not release it
+            # merely because the commit acknowledgement was missing.
+            pass
         elif lifecycle.release_attempted:
             if lifecycle.release_cleanup_error is not None:
                 issues.append(lifecycle.release_cleanup_error)
@@ -1686,6 +1845,134 @@ class BoardDiscoveryService:
             pass
 
     # -- run lifecycle -----------------------------------------------------
+
+    _DISPATCH_CONSUME_SKIP_TOKENS = {
+        "expired": "DispatchClaimExpired",
+        "superseded": "DispatchClaimSuperseded",
+        "already_consumed": "DispatchConsumed",
+        "released": "DispatchClaimLost",
+        "not_found": "DispatchClaimLost",
+    }
+
+    def _begin_dispatch_run(
+        self,
+        snapshot: _SourceSnapshot,
+        lifecycle: _DiscoveryLifecycleState,
+        dispatch_context: _DispatchContext,
+        *,
+        fencing_version: int,
+    ) -> tuple[Optional[uuid.UUID], Optional[DiscoverySourceResult]]:
+        """Start the dispatch run, preserving lease on an unknown outcome."""
+        try:
+            run_id, skip_token, failure_token = self._create_dispatch_running_run(
+                snapshot,
+                dispatch_context,
+                fencing_version=fencing_version,
+            )
+        except BaseException:
+            # A BaseException escaping dispatch consumption may follow a
+            # committed claim consume and running run insert. Fail closed:
+            # mark the dispatch-specific unknown disposition so BaseException
+            # cleanup never releases the execution lease.
+            lifecycle.run_creation_in_progress = True
+            lifecycle.dispatch_consume_outcome_unknown = True
+            raise
+        if failure_token == DISPATCH_CONSUME_OUTCOME_UNKNOWN:
+            # The consume transaction may have committed. Keep
+            # run_creation_in_progress and retain the exact execution lease;
+            # never release it without a commit acknowledgement.
+            lifecycle.dispatch_consume_outcome_unknown = True
+            return None, self._make_result(
+                snapshot,
+                run_id=None,
+                status="failed",
+                error=DISPATCH_CONSUME_OUTCOME_UNKNOWN,
+            )
+        lifecycle.run_id = run_id
+        lifecycle.run_creation_in_progress = False
+        if run_id is None:
+            return None, self._apply_release(
+                lifecycle.grant,
+                False,
+                self._make_dispatch_run_rejection_result(
+                    snapshot,
+                    skip_token=skip_token,
+                    failure_token=failure_token,
+                ),
+                lifecycle=lifecycle,
+            )
+        return run_id, None
+
+    def _create_dispatch_running_run(
+        self,
+        snapshot: _SourceSnapshot,
+        dispatch_context: _DispatchContext,
+        *,
+        fencing_version: int,
+    ) -> tuple[Optional[uuid.UUID], Optional[str], Optional[str]]:
+        """Atomically consume the claim and insert the running run.
+
+        Returns ``(run_id, skip_token, failure_token)``. On rejection or a
+        definite pre-commit failure no run is inserted and the caller releases
+        the exact lease grant. On an unknown commit outcome the failure token
+        is ``DispatchConsumeOutcomeUnknown`` and the caller retains the lease.
+        An unclassified exception from ``consume_claim_for_run`` is treated as
+        an unknown outcome, because the consume transaction may have committed
+        before the exception escaped. The token is passed only as an argument
+        to the dispatch service and never stored in run metadata or result
+        fields.
+        """
+        try:
+            outcome: ConsumeClaimOutcome = (
+                dispatch_context.dispatch_service.consume_claim_for_run(
+                    snapshot.source_id,
+                    dispatch_context.claim_token,
+                    dispatch_context.dispatch_version,
+                    fencing_version=fencing_version,
+                    started_at=self._clock(),
+                )
+            )
+        except Exception:
+            # The consume transaction may have committed before this
+            # unclassified exception escaped. Never map it to a definite
+            # failure that would release the protective execution lease, and
+            # never log or return raw exception text or the claim token.
+            return None, None, DISPATCH_CONSUME_OUTCOME_UNKNOWN
+        if outcome.status == "consumed" and outcome.run_id is not None:
+            return outcome.run_id, None, None
+        if outcome.status == "consumed":
+            # A consumed claim without a run id is ambiguous: a committed run
+            # may exist, so fail closed and keep the lease.
+            return None, None, DISPATCH_CONSUME_OUTCOME_UNKNOWN
+        if outcome.status == "outcome_unknown":
+            return None, None, DISPATCH_CONSUME_OUTCOME_UNKNOWN
+        skip_token = self._DISPATCH_CONSUME_SKIP_TOKENS.get(outcome.status)
+        if skip_token is not None:
+            return None, skip_token, None
+        if outcome.status == "timeout":
+            return None, None, "DispatchConsumeTimeout"
+        return None, None, "DispatchConsumeFailed"
+
+    def _make_dispatch_run_rejection_result(
+        self,
+        snapshot: _SourceSnapshot,
+        *,
+        skip_token: Optional[str],
+        failure_token: Optional[str],
+    ) -> DiscoverySourceResult:
+        if skip_token is not None:
+            return self._make_result(
+                snapshot,
+                run_id=None,
+                status="skipped",
+                error=skip_token,
+            )
+        return self._make_result(
+            snapshot,
+            run_id=None,
+            status="failed",
+            error=failure_token or "DispatchConsumeFailed",
+        )
 
     def _create_running_run(
         self,

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone, timedelta
+import logging
 from typing import List, Optional
 import uuid
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app.models.job import (
@@ -22,9 +24,13 @@ from app.models.job import (
     JobSourcePosting,
     JobSourcePostingLocation,
     JobSourcePostingRemoteEligibility,
+    SourceDispatchClaim,
     SourceExecutionLease,
 )
 from app.services.board_discovery_service import (
+    CLEANUP_DISPOSITION_ATTRIBUTE,
+    CLEANUP_ISSUE_RUN_CREATION_OUTCOME_UNKNOWN,
+    CLEANUP_STATE_SAFE_TO_DISPOSE,
     BoardDiscoveryService,
     BoardDiscoverySummary,
     DiscoveryPreviewSummary,
@@ -40,6 +46,9 @@ from app.services.connectors.base import (
     ConnectorValidationError,
     RawJobPosting,
 )
+from app.services.discovery_run_reconciliation_service import (
+    DiscoveryRunReconciliationService,
+)
 from app.services.entry_level_classifier import EntryLevelClassifier
 from app.services.job_ingestion_service import (
     JobIngestionService,
@@ -47,6 +56,10 @@ from app.services.job_ingestion_service import (
     SourceConfigurationChangedError,
 )
 from app.services.job_normalizer import JobNormalizer
+from app.services.source_dispatch_service import (
+    DISPATCH_CONSUME_OUTCOME_UNKNOWN,
+    SourceDispatchService,
+)
 from app.services.source_execution_lease_service import (
     SourceExecutionLeaseService,
 )
@@ -205,6 +218,7 @@ def _service(
     connectors_by_provider: dict,
     clock=None,
     recorded_configs: Optional[list] = None,
+    dispatch_service=None,
 ) -> BoardDiscoveryService:
     def connector_factory(provider: str, api_region: str) -> BaseConnector:
         if recorded_configs is not None:
@@ -230,6 +244,7 @@ def _service(
         lease_service=lease_service,
         clock=clock or _FixedClock(datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)),
         heartbeat_interval_seconds=100.0,  # SQLite tests do not run renewal threads.
+        dispatch_service=dispatch_service,
     )
 
 
@@ -2080,3 +2095,652 @@ def test_preview_preserves_existing_batch_and_single_source_behavior(
     assert single.source_id == second.id
     assert single.status == "completed"
     assert single.run_id is not None
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.5.7.2 dispatch-aware source execution
+# ---------------------------------------------------------------------------
+
+
+def _make_dispatch_service(session_factory):
+    return SourceDispatchService(
+        session_factory,
+        reservation_ttl_seconds=300,
+        delivery_ttl_seconds=600,
+        publish_attempt_budget_seconds=30,
+        max_dispatch_limit=10,
+        statement_timeout_ms=5000,
+        lock_timeout_ms=5000,
+        dispatcher_id="board-test-dispatcher",
+    )
+
+
+def test_discover_claimed_source_consumes_claim_and_creates_run_atomically(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="claimed")
+    db_session.commit()
+    dispatch_svc = _make_dispatch_service(session_factory)
+    claim = dispatch_svc.claim_next().claim
+    assert claim is not None
+    assert claim.source_id == source.id
+    recorded_configs: list = []
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={
+            "greenhouse": _FakeConnector(
+                postings=[], record_configs=recorded_configs
+            )
+        },
+        dispatch_service=dispatch_svc,
+    )
+
+    result = board_svc.discover_claimed_source(
+        source.id, claim.claim_token, claim.dispatch_version
+    )
+
+    assert result.status == "completed"
+    assert result.run_id is not None
+    assert result.fetched == 0
+    assert recorded_configs  # connector was fetched once
+    assert claim.claim_token not in repr(result)
+    assert claim.claim_token not in str(result)
+
+    db_session.expire_all()
+    run = db_session.get(DiscoveryRun, result.run_id)
+    assert run is not None
+    assert run.source_id == source.id
+    assert run.batch_id == claim.batch_id
+    assert run.status == "completed"
+    assert run.execution_metadata["fencing_version"] == 1
+    assert claim.claim_token not in repr(run.execution_metadata)
+    assert claim.claim_token not in str(run.execution_metadata)
+
+    claim_row = db_session.get(SourceDispatchClaim, source.id)
+    assert claim_row is not None
+    assert claim_row.state == "consumed"
+    assert claim_row.consumed_at is not None
+    assert claim_row.published_at is None
+    assert claim_row.released_at is None
+    assert claim_row.dispatch_version == claim.dispatch_version
+    assert claim_row.claim_token == claim.claim_token
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert lease.lease_expires_at is None
+    db_session.refresh(source)
+    assert source.last_checked_at is not None
+    assert source.failure_count == 0
+
+
+def test_discover_claimed_source_requires_explicit_valid_version(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="version-check")
+    db_session.commit()
+    dispatch_svc = _make_dispatch_service(session_factory)
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        dispatch_service=dispatch_svc,
+    )
+    for bad_version in (None, True, 0, -1, "1"):
+        with pytest.raises(ValueError, match="dispatch_version"):
+            board_svc.discover_claimed_source(
+                source.id, "some-token", bad_version  # type: ignore[arg-type]
+            )
+    with pytest.raises(TypeError):
+        board_svc.discover_claimed_source(  # type: ignore[call-arg]
+            source.id, "some-token"
+        )
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+
+
+@pytest.mark.parametrize("case", ["wrong_token", "wrong_version"])
+def test_discover_claimed_source_consume_rejection_releases_lease(
+    db_session, session_factory, case
+):
+    source = _seed_source(db_session, board_identifier=f"reject-{case}")
+    db_session.commit()
+    dispatch_svc = _make_dispatch_service(session_factory)
+    claim = dispatch_svc.claim_next().claim
+    assert claim is not None
+    recorded_configs: list = []
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={
+            "greenhouse": _FakeConnector(
+                postings=[], record_configs=recorded_configs
+            )
+        },
+        dispatch_service=dispatch_svc,
+    )
+    token = "wrong-token" if case == "wrong_token" else claim.claim_token
+    version = (
+        claim.dispatch_version + 1
+        if case == "wrong_version"
+        else claim.dispatch_version
+    )
+
+    result = board_svc.discover_claimed_source(source.id, token, version)
+
+    assert result.status == "skipped"
+    assert result.error == "DispatchClaimSuperseded"
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert recorded_configs == []
+    assert claim.claim_token not in repr(result)
+    assert token not in repr(result) or token == claim.claim_token
+
+    db_session.expire_all()
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    claim_row = db_session.get(SourceDispatchClaim, source.id)
+    assert claim_row is not None
+    assert claim_row.state == "active"
+    assert claim_row.dispatch_version == claim.dispatch_version
+    assert claim_row.claim_token == claim.claim_token
+    assert claim_row.published_at is None
+    assert claim_row.consumed_at is None
+    assert claim_row.released_at is None
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert lease.lease_expires_at is None
+    assert lease.heartbeat_at is None
+    assert lease.fencing_version == 1
+
+
+class _RaisingDispatchService:
+    def __init__(self, message: str = "raw secret claim-token=do-not-expose"):
+        self._message = message
+        self.calls = 0
+
+    def consume_claim_for_run(self, *args, **kwargs):
+        self.calls += 1
+        raise RuntimeError(self._message)
+
+
+def test_discover_claimed_source_consume_exception_returns_unknown_and_retains_lease(
+    db_session, session_factory, caplog
+):
+    source = _seed_source(db_session, board_identifier="consume-error")
+    db_session.commit()
+    real_dispatch_svc = _make_dispatch_service(session_factory)
+    claim = real_dispatch_svc.claim_next().claim
+    assert claim is not None
+    token = claim.claim_token
+    raw_message = f"raw secret claim-token=do-not-expose token={token}"
+    dispatch_svc = _RaisingDispatchService(raw_message)
+    recorded_configs: list = []
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={
+            "greenhouse": _FakeConnector(
+                postings=[], record_configs=recorded_configs
+            )
+        },
+        dispatch_service=dispatch_svc,
+    )
+    release_calls: list = []
+    real_release = board_svc._lease_service.release
+
+    def recording_release(grant):
+        release_calls.append(grant)
+        return real_release(grant)
+
+    board_svc._lease_service.release = recording_release
+
+    with caplog.at_level(logging.WARNING):
+        result = board_svc.discover_claimed_source(
+            source.id, token, claim.dispatch_version
+        )
+
+    assert dispatch_svc.calls == 1
+    assert result.status == "failed"
+    assert result.error == "DispatchConsumeOutcomeUnknown"
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert result.cleanup_error is None
+    assert recorded_configs == []
+    assert release_calls == []
+    rendered = f"{result!r} {result}"
+    assert "do-not-expose" not in rendered
+    assert "raw secret" not in rendered
+    assert token not in rendered
+    assert "do-not-expose" not in caplog.text
+    assert token not in caplog.text
+    db_session.expire_all()
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    claim_row = db_session.get(SourceDispatchClaim, source.id)
+    assert claim_row is not None
+    assert claim_row.state == "active"
+    assert claim_row.claim_token == token
+    assert claim_row.consumed_at is None
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is not None
+    assert lease.lease_token is not None
+    assert lease.lease_expires_at is not None
+    assert lease.heartbeat_at is not None
+    assert lease.fencing_version == 1
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.5.7.2 consume commit outcome uncertainty
+# ---------------------------------------------------------------------------
+
+
+class _InjectingDispatchSessionFactory:
+    def __init__(self, base_factory, wrap):
+        self._base_factory = base_factory
+        self._wrap = wrap
+        self.sessions = []
+
+    def __call__(self):
+        wrapped = self._wrap(self._base_factory())
+        self.sessions.append(wrapped)
+        return wrapped
+
+
+class _FlushFailBeforeCommitSession:
+    """Fails a write flush before COMMIT, making rollback definite."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.flush_calls = 0
+
+    def flush(self):
+        self.flush_calls += 1
+        raise OperationalError(
+            "INSERT", {}, RuntimeError("simulated pre-commit failure")
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _make_lost_ack_wrapper(claim_token):
+    class _LostAckSession:
+        """Commits for real, then raises as if the acknowledgement was lost."""
+
+        def __init__(self, inner):
+            self._inner = inner
+            self.commit_calls = 0
+
+        def commit(self):
+            self.commit_calls += 1
+            self._inner.commit()
+            raise OperationalError(
+                "COMMIT",
+                {"claim_token": claim_token},
+                RuntimeError(
+                    f"connection lost after commit token={claim_token}"
+                ),
+            )
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    return _LostAckSession
+
+
+def test_discover_claimed_source_definite_rollback_releases_exact_lease(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="definite-rollback")
+    db_session.commit()
+    claim = _make_dispatch_service(session_factory).claim_next().claim
+    assert claim is not None
+    tracker = _InjectingDispatchSessionFactory(
+        session_factory, _FlushFailBeforeCommitSession
+    )
+    recorded_configs: list = []
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={
+            "greenhouse": _FakeConnector(
+                postings=[], record_configs=recorded_configs
+            )
+        },
+        dispatch_service=_make_dispatch_service(tracker),
+    )
+
+    result = board_svc.discover_claimed_source(
+        source.id, claim.claim_token, claim.dispatch_version
+    )
+
+    assert result.status == "failed"
+    assert result.error == "DispatchConsumeFailed"
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert recorded_configs == []
+    assert tracker.sessions and tracker.sessions[0].flush_calls >= 1
+    db_session.expire_all()
+    assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+    claim_row = db_session.get(SourceDispatchClaim, source.id)
+    assert claim_row is not None
+    assert claim_row.state == "active"
+    assert claim_row.dispatch_version == claim.dispatch_version
+    assert claim_row.claim_token == claim.claim_token
+    assert claim_row.published_at is None
+    assert claim_row.consumed_at is None
+    assert claim_row.released_at is None
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is None
+    assert lease.lease_token is None
+    assert lease.lease_expires_at is None
+    assert lease.heartbeat_at is None
+    assert lease.fencing_version == 1
+
+
+def test_discover_claimed_source_commit_ack_lost_keeps_lease_and_unknown_outcome(
+    db_session, session_factory, caplog
+):
+    source = _seed_source(db_session, board_identifier="ack-lost")
+    db_session.commit()
+    claim = _make_dispatch_service(session_factory).claim_next().claim
+    assert claim is not None
+    token = claim.claim_token
+    tracker = _InjectingDispatchSessionFactory(
+        session_factory, _make_lost_ack_wrapper(token)
+    )
+    recorded_configs: list = []
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={
+            "greenhouse": _FakeConnector(
+                postings=[], record_configs=recorded_configs
+            )
+        },
+        dispatch_service=_make_dispatch_service(tracker),
+    )
+    release_calls: list = []
+    real_release = board_svc._lease_service.release
+
+    def recording_release(grant):
+        release_calls.append(grant)
+        return real_release(grant)
+
+    board_svc._lease_service.release = recording_release
+
+    with caplog.at_level(logging.WARNING):
+        result = board_svc.discover_claimed_source(
+            source.id, token, claim.dispatch_version
+        )
+
+    assert result.status == "failed"
+    assert result.error == "DispatchConsumeOutcomeUnknown"
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert recorded_configs == []
+    assert release_calls == []
+    assert token not in repr(result)
+    assert token not in str(result)
+    assert token not in caplog.text
+    assert len(tracker.sessions) == 1
+    assert tracker.sessions[0].commit_calls == 1
+
+    db_session.expire_all()
+    claim_row = db_session.get(SourceDispatchClaim, source.id)
+    assert claim_row is not None
+    assert claim_row.state == "consumed"
+    assert claim_row.consumed_at is not None
+    runs = db_session.execute(select(DiscoveryRun)).scalars().all()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.source_id == source.id
+    assert run.batch_id == claim.batch_id
+    assert run.status == "running"
+    assert run.finished_at is None
+    assert run.execution_metadata == {"fencing_version": 1}
+    assert token not in repr(run.execution_metadata)
+    assert token not in str(run.execution_metadata)
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is not None
+    assert lease.lease_token is not None
+    assert lease.lease_expires_at is not None
+    assert lease.heartbeat_at is not None
+    assert lease.fencing_version == 1
+
+
+def test_unknown_dispatch_consume_outcome_reconciles_only_after_lease_expires(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="ack-lost-reconcile")
+    db_session.commit()
+    claim = _make_dispatch_service(session_factory).claim_next().claim
+    assert claim is not None
+    tracker = _InjectingDispatchSessionFactory(
+        session_factory, _make_lost_ack_wrapper(claim.claim_token)
+    )
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={},
+        dispatch_service=_make_dispatch_service(tracker),
+    )
+    board_svc._clock = _FixedClock(
+        datetime(2020, 1, 1, tzinfo=timezone.utc)
+    )
+
+    result = board_svc.discover_claimed_source(
+        source.id, claim.claim_token, claim.dispatch_version
+    )
+
+    assert result.status == "failed"
+    assert result.error == "DispatchConsumeOutcomeUnknown"
+    db_session.expire_all()
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None and lease.worker_id is not None
+    run = db_session.execute(select(DiscoveryRun)).scalar_one()
+    run_id = run.id
+
+    reconciler = DiscoveryRunReconciliationService(session_factory)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+    first = reconciler.reconcile_stale_runs(stale_before=cutoff)
+    assert first.candidate_count == 1
+    assert first.deferred_count == 1
+    assert first.items[0].reason == "active_matching_lease"
+    db_session.expire_all()
+    assert db_session.get(DiscoveryRun, run_id).status == "running"
+
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    lease.lease_expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    db_session.commit()
+
+    second = reconciler.reconcile_stale_runs(stale_before=cutoff)
+    assert second.candidate_count == 1
+    assert second.reconciled_count == 1
+    assert second.items[0].reason == "matching_lease_expired"
+    db_session.expire_all()
+    reconciled = db_session.get(DiscoveryRun, run_id)
+    assert reconciled.status == "failed"
+    assert reconciled.error_message == "ReconciledStaleRun"
+
+
+class _DelegateThenRaiseDispatchService:
+    """Delegates consume to the real service, then raises after commit."""
+
+    def __init__(self, inner, exc_factory):
+        self._inner = inner
+        self._exc_factory = exc_factory
+        self.calls = 0
+
+    def consume_claim_for_run(self, *args, **kwargs):
+        outcome = self._inner.consume_claim_for_run(*args, **kwargs)
+        assert outcome.status == "consumed"
+        assert outcome.run_id is not None
+        self.calls += 1
+        raise self._exc_factory()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_discover_claimed_source_post_commit_exception_returns_unknown_and_retains_lease(
+    db_session, session_factory, caplog
+):
+    source = _seed_source(db_session, board_identifier="post-commit-raise")
+    db_session.commit()
+    real_dispatch_svc = _make_dispatch_service(session_factory)
+    claim = real_dispatch_svc.claim_next().claim
+    assert claim is not None
+    token = claim.claim_token
+    raw_message = (
+        f"connection lost after commit raw-secret claim_token={token}"
+    )
+    dispatch_svc = _DelegateThenRaiseDispatchService(
+        real_dispatch_svc, lambda: RuntimeError(raw_message)
+    )
+    recorded_configs: list = []
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={
+            "greenhouse": _FakeConnector(
+                postings=[], record_configs=recorded_configs
+            )
+        },
+        dispatch_service=dispatch_svc,
+    )
+    release_calls: list = []
+    real_release = board_svc._lease_service.release
+
+    def recording_release(grant):
+        release_calls.append(grant)
+        return real_release(grant)
+
+    board_svc._lease_service.release = recording_release
+
+    with caplog.at_level(logging.WARNING):
+        result = board_svc.discover_claimed_source(
+            source.id, token, claim.dispatch_version
+        )
+
+    assert dispatch_svc.calls == 1
+    assert result.status == "failed"
+    assert result.error == "DispatchConsumeOutcomeUnknown"
+    assert result.run_id is None
+    assert result.fetched == 0
+    assert result.cleanup_error is None
+    assert recorded_configs == []
+    assert release_calls == []
+    rendered = f"{result!r} {result}"
+    assert raw_message not in rendered
+    assert token not in rendered
+    assert "raw-secret" not in caplog.text
+    assert token not in caplog.text
+    db_session.expire_all()
+    claim_row = db_session.get(SourceDispatchClaim, source.id)
+    assert claim_row is not None
+    assert claim_row.state == "consumed"
+    assert claim_row.consumed_at is not None
+    runs = db_session.execute(select(DiscoveryRun)).scalars().all()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.source_id == source.id
+    assert run.batch_id == claim.batch_id
+    assert run.status == "running"
+    assert run.finished_at is None
+    assert run.execution_metadata == {"fencing_version": 1}
+    assert token not in repr(run.execution_metadata)
+    assert token not in str(run.execution_metadata)
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is not None
+    assert lease.lease_token is not None
+    assert lease.lease_expires_at is not None
+    assert lease.heartbeat_at is not None
+    assert lease.fencing_version == 1
+    assert lease.lease_token not in rendered
+
+
+@pytest.mark.parametrize("base_exception_type", [KeyboardInterrupt, SystemExit])
+def test_dispatch_consume_base_exception_records_unknown_and_retains_lease(
+    db_session, session_factory, caplog, base_exception_type
+):
+    source = _seed_source(
+        db_session,
+        board_identifier=f"base-exc-{base_exception_type.__name__}",
+    )
+    db_session.commit()
+    real_dispatch_svc = _make_dispatch_service(session_factory)
+    claim = real_dispatch_svc.claim_next().claim
+    assert claim is not None
+    token = claim.claim_token
+    original = base_exception_type(
+        f"secret interrupt detail claim_token={token}"
+    )
+    dispatch_svc = _DelegateThenRaiseDispatchService(
+        real_dispatch_svc, lambda: original
+    )
+    board_svc = _service(
+        session_factory,
+        connectors_by_provider={},
+        dispatch_service=dispatch_svc,
+    )
+    release_calls: list = []
+    real_release = board_svc._lease_service.release
+
+    def recording_release(grant):
+        release_calls.append(grant)
+        return real_release(grant)
+
+    board_svc._lease_service.release = recording_release
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(base_exception_type) as exc_info:
+            board_svc.discover_claimed_source(
+                source.id, token, claim.dispatch_version
+            )
+
+    assert exc_info.value is original
+    assert dispatch_svc.calls == 1
+    assert release_calls == []
+    disposition = getattr(original, CLEANUP_DISPOSITION_ATTRIBUTE, None)
+    assert disposition is not None
+    assert disposition is board_svc.last_cleanup_disposition
+    assert disposition.state == CLEANUP_STATE_SAFE_TO_DISPOSE
+    assert disposition.safe_to_dispose is True
+    assert disposition.clean_shutdown is False
+    assert disposition.release_attempted is False
+    assert disposition.release_completed is False
+    assert disposition.run_id is None
+    assert disposition.source_id == source.id
+    assert disposition.issues == (
+        CLEANUP_ISSUE_RUN_CREATION_OUTCOME_UNKNOWN,
+        DISPATCH_CONSUME_OUTCOME_UNKNOWN,
+    )
+    assert board_svc.has_live_heartbeats() is False
+    assert token not in caplog.text
+    assert "secret interrupt detail" not in caplog.text
+    notes = tuple(getattr(original, "__notes__", ()))
+    assert any(DISPATCH_CONSUME_OUTCOME_UNKNOWN in note for note in notes)
+    notes_text = " ".join(notes)
+    assert token not in notes_text
+    assert "secret interrupt detail" not in notes_text
+    db_session.expire_all()
+    claim_row = db_session.get(SourceDispatchClaim, source.id)
+    assert claim_row is not None
+    assert claim_row.state == "consumed"
+    assert claim_row.consumed_at is not None
+    runs = db_session.execute(select(DiscoveryRun)).scalars().all()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.source_id == source.id
+    assert run.batch_id == claim.batch_id
+    assert run.status == "running"
+    assert run.finished_at is None
+    assert run.execution_metadata == {"fencing_version": 1}
+    assert token not in repr(run.execution_metadata)
+    assert token not in str(run.execution_metadata)
+    lease = db_session.get(SourceExecutionLease, source.id)
+    assert lease is not None
+    assert lease.worker_id is not None
+    assert lease.lease_token is not None
+    assert lease.lease_expires_at is not None
+    assert lease.heartbeat_at is not None
+    assert lease.fencing_version == 1

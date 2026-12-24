@@ -15,11 +15,12 @@ import re
 from typing import Iterable, Optional
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models.job import JobSource
+from app.services.source_eligibility import snapshot_from_source_row
 
 SUPPORTED_PROVIDERS = frozenset({"greenhouse", "lever", "ashby"})
 ALLOWED_API_REGIONS: dict[str, frozenset[str]] = {
@@ -283,6 +284,31 @@ class SourceRegistryService:
 
     # --- mutations -------------------------------------------------------
 
+    def _db_now_expression(self):
+        bind = self._session.get_bind()
+        if bind.dialect.name == "postgresql":
+            return func.clock_timestamp()
+        return func.now()
+
+    def _refresh_dispatch_eligible_at(self, source: JobSource) -> None:
+        """Set eligibility timestamp from the database clock.
+
+        Writes the timestamp with an explicit SQL update so the value is
+        produced by the database clock (never an application-clock Python
+        default), then refreshes the ORM attribute to observe the persisted
+        value. Pending source metadata changes are flushed first so the
+        activation/repair transition and timestamp land in the same
+        transaction/savepoint and remain rollback-safe.
+        """
+        self._session.flush()
+        self._session.execute(
+            update(JobSource)
+            .where(JobSource.id == source.id)
+            .values(dispatch_eligible_at=self._db_now_expression())
+            .execution_options(synchronize_session=False)
+        )
+        self._session.refresh(source, attribute_names=["dispatch_eligible_at"])
+
     def register_source(self, reg: SourceRegistration) -> tuple[JobSource, str]:
         """Idempotent upsert by canonical identity.
 
@@ -305,6 +331,10 @@ class SourceRegistryService:
             )
             self._session.add(source)
             self._session.flush()
+            # The database server default covers direct inserts. Use an
+            # explicit database wall-clock update here so PostgreSQL gets
+            # clock_timestamp() rather than transaction-start now().
+            self._refresh_dispatch_eligible_at(source)
             return source, "created"
 
         changed = self._apply_updates(source, valid)
@@ -330,8 +360,12 @@ class SourceRegistryService:
             raise SourceRegistryError(
                 f"Source not found for ({provider}, {region}, {board})."
             )
+        was_active = bool(source.is_active)
         source.is_active = is_active
-        self._session.flush()
+        if not was_active and is_active:
+            self._refresh_dispatch_eligible_at(source)
+        else:
+            self._session.flush()
         return source
 
     def sync_manifest(
@@ -378,6 +412,8 @@ class SourceRegistryService:
 
     def _apply_updates(self, source: JobSource, valid: SourceRegistration) -> bool:
         """Apply permitted metadata updates. Returns True if anything changed."""
+        was_active = bool(source.is_active)
+        was_discoverable = snapshot_from_source_row(source) is not None
         changed = False
         if source.company_name != valid.company_name:
             source.company_name = valid.company_name
@@ -388,6 +424,16 @@ class SourceRegistryService:
         if valid.is_active is not None and source.is_active != valid.is_active:
             source.is_active = valid.is_active
             changed = True
+
+        if changed and source.is_active is True:
+            became_active = not was_active
+            repaired_active = (
+                was_active
+                and not was_discoverable
+                and snapshot_from_source_row(source) is not None
+            )
+            if became_active or repaired_active:
+                self._refresh_dispatch_eligible_at(source)
         return changed
 
     def _plan_outcomes(

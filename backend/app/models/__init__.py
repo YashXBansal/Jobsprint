@@ -5,7 +5,7 @@ from app.models.resume import Resume, ResumeVersion
 from app.models.audit import AuditLog
 from app.models.job import (
     JobSource, Job, JobSourcePosting, JobSkill, DiscoveryRun,
-    SourceExecutionLease, TransactionalOutbox, GeographicPlace,
+    SourceExecutionLease, SourceDispatchClaim, TransactionalOutbox, GeographicPlace,
     GeographicPlaceAlias, GeographicRegion, GeographicRegionMembership,
     JobSourcePostingLocation, JobSourcePostingRemoteEligibility, CandidateLocationPreference
 )
@@ -32,6 +32,7 @@ __all__ = [
     "JobSkill",
     "DiscoveryRun",
     "SourceExecutionLease",
+    "SourceDispatchClaim",
     "TransactionalOutbox",
     "GeographicPlace",
     "GeographicPlaceAlias",
