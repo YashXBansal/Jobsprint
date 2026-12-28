@@ -27,6 +27,24 @@ class Settings(BaseSettings):
     DB_POOL_TIMEOUT_SECONDS: int = 30
     DB_CONNECT_TIMEOUT_SECONDS: int = 10
 
+    # Phase 2.5.7.3 Celery / broker / worker
+    CELERY_BROKER_URL: str = ""
+    CELERY_DISCOVERY_QUEUE: str = "discovery.dispatch"
+    CELERY_WORKER_CONCURRENCY: int = 1
+
+    # Phase 2.5.7.3 source dispatch service configuration
+    DISCOVERY_DISPATCH_BATCH_LIMIT: int = 1
+    DISCOVERY_DISPATCH_RESERVATION_TTL_SECONDS: float = 300.0
+    DISCOVERY_DISPATCH_DELIVERY_TTL_SECONDS: float = 600.0
+    DISCOVERY_DISPATCH_PUBLISH_ATTEMPT_BUDGET_SECONDS: float = 30.0
+    DISCOVERY_DISPATCH_MAX_LIMIT: int = 10
+    DISCOVERY_DISPATCH_STATEMENT_TIMEOUT_MS: int = 5000
+    DISCOVERY_DISPATCH_LOCK_TIMEOUT_MS: int = 5000
+
+    # Phase 2.5.7.3 worker startup readiness gate
+    WORKER_READINESS_TIMEOUT_SECONDS: float = 60.0
+    WORKER_READINESS_RETRY_INTERVAL_SECONDS: float = 2.0
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
