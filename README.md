@@ -6,17 +6,29 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 ## Current Project Status
 
-**Documentation snapshot:** 23 December 2026
+**Documentation snapshot:** 28 December 2026
 
-**Latest application commit recorded in this documentation update:** `154663c` — `feat(discovery): add stale run reconciliation CLI`. The user reports Phase 2.5.6 Units 1–4 are committed and pushed; Unit 5 (this documentation and regression record) is in progress.
+**Latest application commit recorded in this documentation update:** `2032c9c` — `feat(discovery): add dispatch and readiness CLIs`.
 
-**Recent backend discovery milestones:** `01b3ee9` (runtime composition and per-source execution), `f8ec267` (read-only discovery preview), and `e01bfdd` (one-shot discovery CLI) complete Phase 2.5.5. Phase 2.5.6 Units 1–4 are `875e498` (BaseException-safe lifecycle cleanup), `ddcf865` (graceful CLI shutdown), `0e1d164` (stale-run reconciliation service), and `154663c` (one-shot reconciliation CLI). `5a2e1d7` (`test: isolate SQLite test database`) is recorded separately as test-infrastructure work, not a functional unit.
+**Phase 2.5.7.3 status:** WP1 — Celery Worker Foundation is complete at `5617ef2`; WP2 — Operator Dispatch CLI and Worker Readiness CLI is complete at `2032c9c`; WP3 — broker-backed worker integration and runtime verification is planned and not started.
+
+**Recent backend discovery milestones:** Phase 2.5.6 Units 1–4 are `875e498`, `ddcf865`, `0e1d164`, and `154663c`; Unit 5 is complete at `518d263`; test-infrastructure commit `5a2e1d7` remains separate. Phase 2.5.7.1 is `adc8537` (Celery-independent worker execution boundary), 2.5.7.2 is `b21d3d1` (durable source selection/dispatch), and 2.5.7.3 WP1/WP2 are `5617ef2` and `2032c9c`.
 
 **Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). Earlier backend discovery milestones remain `895c119` (in-process board discovery) and `34a3a88` (distributed source lease lifecycle).
 
-**Recorded Alembic migration head:** `0007` (unchanged through Phase 2.5.6 Units 1–4; the lease table was introduced by the existing `0005` migration)
+**Recorded Alembic migration head:** `0008` — `0008_add_source_dispatch_claims_and_eligibility.py` adds dispatch eligibility metadata and durable source dispatch claims.
 
-**Latest user-reported backend verification:** the user executed these runs against the isolated `jobsprint_test` PostgreSQL database; execution timestamps were not recorded in this document and the documentation assistant did not run them.
+**Latest user-reported backend verification (28 December 2026):**
+
+- **WP1 worker-focused verification:** 103 new worker tests passed.
+- **Dispatch/worker-boundary regression tests (SourceDispatchService, DiscoveryWorkerBoundary, DiscoveryRuntime):** 96 passed and 7 skipped.
+- **WP2 focused verification:** 44 passed, 2 warnings, using `docker compose exec backend pytest -q tests/test_cli_dispatch_sources.py tests/test_cli_check_worker_readiness.py`.
+- **WP2 Python compilation:** passed for all four WP2 files with `python -W error -m py_compile`.
+- **General full backend regression:** 1,330 passed, 27 skipped, 28 warnings in 492.63 seconds. This run did not have `JOBSPRINT_TEST_DATABASE_URL` configured, so PostgreSQL-gated tests were skipped.
+- **PostgreSQL integration subset:** 25 passed, 1,332 deselected, 28 warnings in 25.34 seconds with `pytest -q -m pg -rs` against dedicated `jobsprint_test`.
+- **Live readiness smoke:** `check_worker_readiness` returned `READINESS_OK revision=0008` against `jobsprint_test`.
+
+**Earlier Phase 2.5.6 verification (recorded in the previous documentation snapshot; exact execution date not recorded).**
 
 - **Full backend regression:** **1,100 passed, 0 failed, 0 skipped, 20 non-fatal warnings**.
 - **Focused Unit 4 tests (stale-run reconciliation service and CLI):** **60 passed, 0 failed, 0 skipped, 3 non-fatal warnings**.
@@ -65,8 +77,12 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.5.3 — In-process board discovery:** complete and pushed in `895c119`; `BoardDiscoveryService` fetches active registered boards, persists per-source `DiscoveryRun` telemetry, and ingests each posting independently through `JobIngestionService`.
 - **Phase 2.5.4 — Distributed source execution coordination:** complete and pushed in `34a3a88`; discovery uses `SourceExecutionLeaseService` for acquisition, renewal, grant validation/fencing, and safe release, with a heartbeat lifecycle and run-only fallback for terminal/cleanup failures.
 - **Phase 2.5.5 — Production composition:** complete; `discovery_runtime.py` wires one shared `SourceExecutionLeaseService` into discovery and ingestion, `preview_discovery()` adds a read-only eligibility preview, and `app.cli.discover` provides an explicitly invoked one-shot discovery CLI (`SOURCE_UUID` or `--all`, optional `--dry-run`). No scheduler or dedicated worker is introduced.
-- **Phase 2.5.6 Units 1–4 — Operational reliability:** complete and reported committed/pushed; discovery cleanup is BaseException-safe and publishes a machine-readable `DiscoveryCleanupDisposition`, the discovery CLI coordinates SIGINT/SIGTERM shutdown and safe at-most-once engine disposal, a service reconciles eligible stale running `DiscoveryRun` records without releasing leases or updating source health, and `app.cli.reconcile_runs` exposes one bounded reconciliation page per invocation. Unit 5 (this documentation and regression record) is in progress.
-- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.6 Units 1–4 did not add backend HTTP routes or database migrations. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
+- **Phase 2.5.6 Units 1–5 — Operational reliability:** complete and pushed. Units 1–4 add cleanup/disposition, graceful CLI shutdown, stale-run reconciliation service, and the one-shot reconciliation CLI; Unit 5 documentation and regression recording is complete at `518d263`.
+- **Phase 2.5.7.1 — Worker execution boundary:** complete and pushed in `adc8537532fd3f5a6646551cb3bf0bf0c4e6af0e`; it is Celery-independent and provides lazy process-local runtime reuse, non-blocking one-source-at-a-time admission, sanitized summaries, fail-closed cleanup behavior, heartbeat liveness verification, and `may_dispose_engine()` as a safety gate.
+- **Phase 2.5.7.2 — Source selection and dispatch:** complete and pushed in `b21d3d1beef2878674fb00c67e8cd98fddbd8e52`; it adds `SourceDispatchService`, durable dispatch claims, fair eligible-source selection, dispatch versioning/fencing, and dispatch-aware execution through `DiscoveryWorkerBoundary`. Migration `0008` belongs to this milestone.
+- **Phase 2.5.7.3 WP1 — Celery worker foundation:** complete in `5617ef2`; the repository now contains a Celery application, dispatch publisher, discovery task, PID-safe process context, lightweight lifecycle signal receivers, and worker configuration. This is foundation code, not evidence of a deployed operational worker.
+- **Phase 2.5.7.3 WP2 — Operator dispatch and readiness:** complete in `2032c9c`; `dispatch_sources` is a one-shot dispatch CLI and `check_worker_readiness` is a read-only PostgreSQL/Alembic startup gate. It does not provide scheduling or HTTP endpoints.
+- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.6 Units 1–5 did not add backend HTTP routes or database migrations. Migration `0008` was introduced later by Phase 2.5.7.2. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
 
 ### Current milestone and remaining work
 
@@ -76,8 +92,8 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.4.1–2.4.4:** complete — catalogue, filters, dossier, and browser-verified integration/regression.
 - **Phase 2.5.1–2.5.4:** complete — ATS board-fetch primitives, manifest-driven source registry/CLI, in-process board discovery, and distributed source execution leases with heartbeat/fencing.
 - **Phase 2.5.5:** complete — shared runtime composition, read-only discovery preview, and one-shot discovery CLI.
-- **Phase 2.5.6 Units 1–4:** complete — BaseException-safe cleanup with fail-closed disposition, graceful discovery CLI shutdown, stale-run reconciliation service, and one-shot reconciliation CLI. Unit 5 documentation is in progress.
-- **Latest application commit recorded here:** `154663c` — `feat(discovery): add stale run reconciliation CLI`.
+- **Phase 2.5.6 Units 1–5:** complete — Units 1–4 add BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and CLI; Unit 5 documentation and regression record is complete at `518d263`.
+- **Latest application commit recorded here:** `2032c9c` — `feat(discovery): add dispatch and readiness CLIs`.
 - **Phase 2.5 remains in progress.** Discovery, lease coordination, preview, and reconciliation are explicitly invoked in-process services/operator CLIs. Stale-run reconciliation is a manual, one-shot, state-changing operation; it does not process subsequent pages automatically. A recurring scheduler, dedicated discovery worker/deployment, transactional-outbox producer/dispatcher, automatic recovery of live-but-stuck executions, automatic posting-closure/reopening policy, and broad live-provider certification are not yet implemented. A live heartbeat can continue renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease rather than reclaiming it.
 - **Next engineering scope within Phase 2.5:** design and implement the scheduled runtime and outbox lifecycle, then separately specify and approve posting availability/closure semantics and repeatable live-provider verification.
 - **Phase 2.6:** candidate-job matching and relevance ranking — planned after automated ingestion is operational.
@@ -117,7 +133,12 @@ The canonical sequence below preserves the frontend integration milestone **2.3*
 | **2.5.3** | In-process board discovery, per-posting persistence, and `DiscoveryRun` telemetry                                                             | Complete; pushed in `895c119`                                                                                    |
 | **2.5.4** | Distributed source execution leases, grant fencing, and heartbeat lifecycle                                                                   | Complete; pushed in `34a3a88`                                                                                    |
 | **2.5.5** | Shared runtime composition, read-only discovery preview, and one-shot discovery CLI                                                           | Complete (`01b3ee9`, `f8ec267`, `e01bfdd`)                                                                       |
-| **2.5.6** | Operational reliability: BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and one-shot CLI                 | Units 1–4 complete; Unit 5 documentation in progress                                                             |
+| **2.5.6** | Operational reliability: BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and one-shot CLI                 | Complete; Units 1–5, including `518d263`                                                                         |
+| **2.5.7.1** | Celery-independent process-local worker execution boundary                                                                              | Complete (`adc8537`)                                                                                             |
+| **2.5.7.2** | Durable source selection, dispatch claims, and dispatch-aware execution                                                                  | Complete (`b21d3d1`)                                                                                             |
+| **2.5.7.3 WP1** | Celery worker foundation: app, task, publisher, process context, lifecycle signals, and worker settings                                  | Complete (`5617ef2`)                                                                                             |
+| **2.5.7.3 WP2** | Operator dispatch CLI and worker readiness CLI                                                                                            | Complete (`2032c9c`)                                                                                             |
+| **2.5.7.3 WP3** | Broker-backed worker integration and runtime verification                                                                                | Planned / not started                                                                                            |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                                  | Planned                                                                                                          |
 | **2.7**   | Job alerts and notifications                                                                                                                  | Planned                                                                                                          |
 | **Later** | Human-approved application automation                                                                                                         | Planned                                                                                                          |
@@ -143,7 +164,7 @@ GeoNames dataset and importer details are supporting workstreams within the Phas
 
 The job domain includes `JobSource`, `Job`, `JobSourcePosting`, `JobSkill`, and `DiscoveryRun`. Later additive migrations provide source API region, requisition IDs, normalized posting snapshots, content-hash versioning, geographic places/aliases/regions, posting locations, remote eligibility, candidate location preferences, source-execution leases, and a transactional-outbox table.
 
-The current migration head is recorded as `0007`. The existence of lease/outbox tables does not mean a worker, dispatcher, or discovery scheduler is operational.
+The current migration head is recorded as `0008`. Migration `0008_add_source_dispatch_claims_and_eligibility.py` belongs to Phase 2.5.7.2 and adds `dispatch_eligible_at` to source records plus the durable `source_dispatch_claims` table for broker-independent dispatch claims. It follows `0007`; it is not a migration introduced by Phase 2.5.7.3 WP1/WP2. The existence of worker code, lease/outbox tables, or broker configuration does not mean a worker, dispatcher, scheduler, or outbox lifecycle is operational.
 
 #### ATS connector adapters
 
@@ -369,7 +390,7 @@ The 2.5.3 discovery implementation is an in-process service, not a scheduled job
 - `backend/app/cli/discover.py` exposes the explicitly invoked one-shot discovery operator CLI. It requires exactly one scope (`SOURCE_UUID` or `--all`) and supports a strictly read-only `--dry-run`. Argument parsing and validation happen before loading database/runtime dependencies, and the shared SQLAlchemy engine is disposed at most once after execution starts.
 - Manual ATS URL ingestion and source-registry synchronization remain compatible and unchanged. Phase 2.5.5 added no HTTP route or migration.
 
-#### Phase 2.5.6 — Operational reliability (Units 1–4 complete; Unit 5 documentation in progress)
+#### Phase 2.5.6 — Operational reliability (Units 1–5 complete)
 
 **Unit 1 — BaseException-safe discovery lifecycle cleanup (`875e498`)**
 
@@ -398,7 +419,7 @@ The 2.5.3 discovery implementation is an in-process service, not a scheduled job
 
 **Explicit operational limitation:** a live heartbeat can continue renewing a source lease even when the main execution thread is stuck. That lease remains active, so reconciliation defers the matching run; it must not reclaim that lease or claim the execution is dead. There is no automatic recovery mechanism for live-but-stuck executions. Reconciliation is an operator-triggered, state-changing CLI operation that can mark eligible stale running records failed; it is not a scheduler, automatic retry loop, or automatic pagination worker.
 
-**Verification:** latest user-reported regression results are recorded in Current Project Status above (full backend: 1,100 passed, 0 failed, 0 skipped, 20 non-fatal warnings; focused Unit 4: 60 passed, 0 failed, 0 skipped, 3 non-fatal warnings; isolated `jobsprint_test`). The documentation assistant did not execute these tests. No HTTP route, model, or migration was added by Units 1–4; migration head remains `0007`.
+**Historical verification:** latest user-reported regression results for earlier checkpoints are recorded in the sections above. No HTTP route or migration was added by Phase 2.5.6 Units 1–4; migration `0008` was subsequently added by Phase 2.5.7.2. The 28 December 2026 WP1/WP2 and PostgreSQL evidence is recorded in the current status section above.
 
 #### Operator CLI usage (Phase 2.5.5–2.5.6)
 
@@ -438,6 +459,46 @@ docker compose exec backend python -m app.cli.reconcile_runs --all --stale-befor
 
 Reconciliation exit codes: `0` no failed or deferred candidates (including empty and skipped-only); `1` failed candidate, unexpected error, or disposal failure; `2` argument/usage error; `3` deferred candidate(s) with no failures; `130` KeyboardInterrupt.
 
+#### Recent commit history
+
+| Commit | Description |
+| ------ | ----------- |
+| `5617ef2` | `feat(discovery): add Celery worker foundation` |
+| `2032c9c` | `feat(discovery): add dispatch and readiness CLIs` |
+| `518d263` | `docs(discovery): document phase 2.5.6 reliability` |
+| `adc8537532fd3f5a6646551cb3bf0bf0c4e6af0e` | `feat(discovery): add worker execution boundary` |
+| `b21d3d1beef2878674fb00c67e8cd98fddbd8e52` | `feat(discovery): add source selection and dispatch` |
+
+#### Dispatch and readiness CLIs (Phase 2.5.7.3)
+
+Source registry synchronization (`sync_sources`), in-process discovery (`discover`), stale-run reconciliation (`reconcile_runs`), broker dispatch (`dispatch_sources`), and worker startup readiness (`check_worker_readiness`) are separate operator/runtime responsibilities:
+
+- `sync_sources` validates and synchronizes the declarative ATS source manifest; it does not dispatch or execute discovery.
+- `discover` executes the existing in-process discovery lifecycle for an explicit source scope.
+- `reconcile_runs` reconciles one bounded page of eligible stale running records; it does not dispatch new work.
+- `dispatch_sources` claims and publishes one dispatch batch through the existing `SourceDispatchService` and `CeleryDispatchPublisher`; it does not start a Celery worker or scheduler.
+- `check_worker_readiness` is a separate short-lived read-only process that verifies PostgreSQL and Alembic revision compatibility before a worker parent starts.
+
+Dispatch operator usage:
+
+```bash
+# Use settings.DISCOVERY_DISPATCH_BATCH_LIMIT
+docker compose exec backend python -m app.cli.dispatch_sources
+
+# Override the batch limit explicitly
+docker compose exec backend python -m app.cli.dispatch_sources --limit 1
+```
+
+`--limit` must be a positive integer and cannot exceed `DISCOVERY_DISPATCH_MAX_LIMIT`. The CLI returns `0` for a normal empty batch or published items with no `already_released` mark, `1` for ambiguous/rejected/failed/guard/non-normal outcomes or `already_released`, `2` for invalid arguments/configuration, and `130` for `KeyboardInterrupt`.
+
+Worker readiness usage:
+
+```bash
+docker compose exec backend python -m app.cli.check_worker_readiness
+```
+
+`check_worker_readiness` accepts no command-line arguments. It requires PostgreSQL, executes `SELECT 1`, validates Alembic revision compatibility, and returns fixed success/failure output. Exit codes are `0` success, `1` readiness failure/timeout/incompatible state, `2` unexpected arguments or invalid configuration, and `130` interruption.
+
 ## Technology Stack
 
 | Layer                         | Technology                                                                                                           |
@@ -463,10 +524,11 @@ JobSprint/
 │   └── ARCHITECTURE.md
 ├── docker-compose.yml
 ├── backend/
-│   ├── alembic/versions/       # migrations 0001 through 0007
+│   ├── alembic/versions/       # migrations 0001 through 0008
 │   ├── app/
 │   │   ├── api/v1/             # auth, profile/resume, and jobs routes
-│   │   ├── cli/                # source-registry, discovery, and reconciliation CLIs
+│   │   ├── cli/                # registry, discovery, reconciliation, dispatch, and readiness CLIs
+│   │   ├── worker/             # Celery app, publisher, task, process context, and lifecycle signals
 │   │   ├── core/               # settings, security, database session
 │   │   ├── models/             # user, profile, resume, job, geographic models
 │   │   └── services/
@@ -474,7 +536,10 @@ JobSprint/
 │   │       ├── geonames/       # manifest, readers, parsers, importers/audits
 │   │       ├── board_discovery_service.py
 │   │       ├── discovery_runtime.py
+│   │       ├── discovery_worker_boundary.py
 │   │       ├── discovery_run_reconciliation_service.py
+│   │       ├── source_dispatch_service.py
+│   │       ├── source_eligibility.py
 │   │       ├── source_execution_lease_service.py
 │   │       ├── source_lease_heartbeat.py
 │   │       ├── source_registry.py
@@ -517,7 +582,7 @@ docker compose exec backend alembic upgrade head
 docker compose exec backend alembic current
 ```
 
-The recorded migration head for this documentation snapshot is `0007`.
+The recorded migration head for this documentation snapshot is `0008`.
 
 Run the backend test suite:
 
@@ -593,9 +658,10 @@ git diff --check
 git diff --cached --check
 ```
 
-## Remaining Phase 2.5 Work
+## Remaining Phase 2.5.7.3 Work
 
-- **Scheduling and runtime:** add a scheduler and dedicated worker execution path for the existing in-process `BoardDiscoveryService`; define cadence, deployment, concurrency, health checks, and operational observability. Phase 2.5.5 provides a shared composition helper and manual discovery CLI; Phase 2.5.6 provides lifecycle cleanup, graceful CLI shutdown, and manual one-shot reconciliation. No recurring polling, Celery-based discovery execution, dedicated worker, or live-but-stuck execution recovery is running today.
+- **WP3 — broker-backed worker integration:** start the real Redis/Celery prefork worker execution path, inject and verify existing discovery/runtime composition in worker children, and prove PostgreSQL-backed claim consumption, lease fencing, run creation, source health updates, duplicate delivery handling, acknowledgement-loss behavior, and graceful/unsafe shutdown. No WP3 runtime verification or dedicated worker deployment is complete today.
+- **Scheduling and runtime:** after WP3 integration is verified, add a scheduler and dedicated worker deployment/cadence if approved; define concurrency, process supervision, health checks, and operational observability.
 - **Transactional outbox:** implement the outbox producer/dispatcher lifecycle, delivery retries, idempotent consumers, and operational observability. The table exists, but no producer/dispatcher lifecycle is operational.
 - **Availability lifecycle:** define evidence-based posting verification and closure rules. A missed posting in one poll or a source outage must not automatically be treated as closed. Distinguish observed, stale/unverified, temporarily unavailable, and confirmed closed states; preserve `closed_at` until an explicit policy authorizes a transition.
 - **One-shot reconciliation and live-heartbeat limitation:** `reconcile_runs` is a manually invoked, state-changing operation that processes one bounded page and never automatically paginates, releases leases, or updates source health. A live heartbeat can keep renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease and must not reclaim it. There is no automatic recovery for live-but-stuck executions.

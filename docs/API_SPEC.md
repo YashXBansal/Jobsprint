@@ -4,10 +4,15 @@
 **Documentation UI:** `http://localhost:8000/api/v1/docs`
 **OpenAPI schema:** `http://localhost:8000/api/v1/openapi.json`
 **Latest evidenced live schema check:** 10 December 2026
-**Documentation update:** 23 December 2026
-**Recorded implementation baseline:** `154663c` (Phase 2.5.6 Unit 4 reported committed and pushed; Unit 5 documentation in progress)
+**Documentation update:** 28 December 2026
+**Recorded implementation baseline:** `2032c9c` (`feat(discovery): add dispatch and readiness CLIs`)
+**Recorded Alembic migration head:** `0008`
 
-This specification separates HTTP routes observed in the running FastAPI application's OpenAPI schema from service-layer capabilities, schema/DTO definitions, CLI tooling, and frontend consumption. The live OpenAPI schema is authoritative for the registered HTTP contract. The 7 December 2026 route inventory is retained below as a historical record; the three Jobs API routes were confirmed in the running application's `/api/v1/openapi.json` on 10 December 2026. The initial frontend integration (Phase 2.3), catalogue/dossier work (Phase 2.4), authentication resilience (`19fd2a2`), Phase 2.5.1–2.5.4, Phase 2.5.5 (Production Composition), and Phase 2.5.6 Units 1–4 did not add or change backend HTTP routes. `BoardDiscoveryService`, `SourceExecutionLeaseService`, discovery runtime composition, and stale-run reconciliation are service-layer components; `sync_sources`, `discover`, and `reconcile_runs` are operator CLIs. None is a public HTTP endpoint. The three Jobs API paths below remain the latest evidenced live Jobs API contract.
+Migration `0005` introduced source-execution lease infrastructure, `0007` introduced the geographic population/GeoNames metadata work, and `0008` introduced source dispatch eligibility and durable source dispatch claims under Phase 2.5.7.2.
+
+This specification separates HTTP routes observed in the running FastAPI application's OpenAPI schema from service-layer capabilities, schema/DTO definitions, CLI tooling, and frontend consumption. The live OpenAPI schema is authoritative for the registered HTTP contract. The 7 December 2026 route inventory is retained below as a historical record; the three Jobs API routes were confirmed in the running application's `/api/v1/openapi.json` on 10 December 2026. The initial frontend integration (Phase 2.3), catalogue/dossier work (Phase 2.4), authentication resilience (`19fd2a2`), Phase 2.5.1–2.5.6 Units 1–5, and Phase 2.5.7.1–2.5.7.3 WP2 did not introduce public HTTP routes. `BoardDiscoveryService`, `SourceExecutionLeaseService`, discovery runtime composition, stale-run reconciliation, dispatch claims, worker boundary, Celery task, dispatch CLI, and readiness CLI are service/operator/runtime components, not public HTTP endpoints. The three Jobs API paths below remain the latest evidenced live Jobs API contract.
+
+Phase 2.5.7.1 (`adc8537`) introduced the Celery-independent process-local discovery execution boundary. Phase 2.5.7.2 (`b21d3d1`) then added durable source selection/dispatch claims and dispatch-aware execution. Phase 2.5.7.3 WP1 (`5617ef2`) added the Celery application foundation, dispatch publisher, discovery task, process context, and lifecycle signals. WP2 (`2032c9c`) added the `dispatch_sources` and `check_worker_readiness` operator/runtime CLIs. None of these work packages added HTTP routes. WP3, broker-backed worker integration and runtime verification, is not started.
 
 ## 1. Live, Runtime-Verified Routes
 
@@ -175,7 +180,23 @@ Units 3–4 add manual one-shot stale `DiscoveryRun` reconciliation. Candidate l
 
 `backend/app/cli/reconcile_runs.py` is an operator-triggered state-changing one-shot CLI: exactly one scope (`SOURCE_UUID` or `--all`), mandatory timezone-aware `--stale-before`, optional `--limit` (1–500, default 100), and paired cursor arguments (`--cursor-started-at` with `--cursor-run-id`). It emits per-candidate disposition/reason lines, summary counts, and an optional `next_cursor`, processes one bounded page per invocation, and never automatically paginates; the next page requires a separate manual invocation with the cursor. Exit codes are `0` (no failed/deferred, including empty/skipped-only), `1` (failed candidate/unexpected error/disposal failure), `2` (usage error), `3` (deferred without failures), and `130` (KeyboardInterrupt). Usage and examples are in `README.md`; this CLI is not an HTTP endpoint.
 
-Known limitation: a live heartbeat can keep renewing a lease even when the main execution thread is stuck. That lease remains active, so reconciliation defers the matching run and must not reclaim it. There is no automatic recovery for live-but-stuck executions. Phase 2.5.6 Units 1–4 added no migration (head remains `0007`) and no HTTP route. The `TransactionalOutbox` table exists, but no producer/dispatcher lifecycle is operational, and no scheduler, dedicated discovery worker, Celery-based discovery execution, automatic stuck-process recovery, or automatic posting closure/reopening is implemented.
+Known limitation: a live heartbeat can keep renewing a lease even when the main execution thread is stuck. That lease remains active, so reconciliation defers the matching run and must not reclaim it. There is no automatic recovery for live-but-stuck executions. Phase 2.5.6 Units 1–5 added no migration or HTTP route; the current migration head is `0008` from the separate Phase 2.5.7.2 dispatch milestone. The `TransactionalOutbox` table exists, but no producer/dispatcher lifecycle is operational, and no scheduler, deployed dedicated discovery worker, verified Celery-backed execution path, automatic stuck-process recovery, or automatic posting closure/reopening is implemented.
+
+#### Phase 2.5.7.3 operator and worker boundary
+
+The following are internal operator/runtime components, not HTTP API resources:
+
+- `python -m app.cli.dispatch_sources [--limit N]` claims a bounded dispatch batch using `SourceDispatchService.dispatch_batch(limit, publisher)` and publishes it through `CeleryDispatchPublisher`.
+- `python -m app.cli.check_worker_readiness` is a read-only PostgreSQL/Alembic gate run before the Celery worker parent starts. It accepts no command-line arguments.
+- `app.worker.celery_app` creates the JSON-only Celery app and routes task `discovery.execute_claimed_source` to `settings.CELERY_DISCOVERY_QUEUE`.
+- `CeleryDispatchPublisher` sends exactly three task arguments: source UUID string, claim token string, and positive dispatch version. Publisher logging representations redact task arguments.
+- The discovery task validates payload shape, obtains a process/PID-local dispatch service and boundary, and invokes `DiscoveryWorkerBoundary.execute_dispatch(...)`.
+
+Dispatch and readiness settings include `CELERY_BROKER_URL`, `CELERY_DISCOVERY_QUEUE`, `CELERY_WORKER_CONCURRENCY`, dispatch TTL/limit/timeout settings, and `WORKER_READINESS_TIMEOUT_SECONDS` / `WORKER_READINESS_RETRY_INTERVAL_SECONDS`.
+
+The readiness gate validates PostgreSQL dialect/connectivity, a bounded current revision, exactly one project and database revision state, ancestry to `0008`, and a project migration head compatible with `0008`. It uses a transaction-local statement timeout and never runs migrations or writes schema/data. The dispatch CLI exit codes are `0` normal success/empty, `1` ambiguous/rejected/failed/guard/non-normal outcomes (including `already_released`), `2` argument/configuration error, and `130` interruption.
+
+These components do not add `/dispatch`, `/worker`, `/discovery`, or `/readiness` HTTP routes. FastAPI route registration and Celery broker execution remain separate concerns. Docker Compose does not currently define a dedicated Celery worker service.
 
 Historical regression evidence retained: the full backend suite on 20 December 2026 recorded **823 passed, 0 failed, 18 warnings** (801.84s), and the focused Phase 2.5.3–2.5.4 suite recorded **165 passed**. These are not the latest Phase 2.5.6 results.
 
@@ -206,7 +227,12 @@ Historical regression evidence retained: the full backend suite on 20 December 2
 | **2.5.3** | In-process board discovery, persistence, and `DiscoveryRun` telemetry                                                                     | Complete; `895c119`                                                                |
 | **2.5.4** | Distributed source leases, grant fencing, and heartbeat lifecycle                                                                         | Complete; `34a3a88`                                                                |
 | **2.5.5** | Production Composition: shared runtime composition, read-only discovery preview, and one-shot discovery CLI                                | Complete; `01b3ee9`, `f8ec267`, `e01bfdd`                                          |
-| **2.5.6** | Operational Reliability: BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and one-shot CLI               | Units 1–4 complete; Unit 5 documentation in progress                               |
+| **2.5.6** | Operational Reliability: BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and one-shot CLI               | Units 1–5 complete; `518d263`                                                      |
+| **2.5.7.1** | Celery-independent process-local worker execution boundary                                                                                | Complete; `adc8537`                                                               |
+| **2.5.7.2** | Durable source selection, dispatch claims, and dispatch-aware execution                                                                    | Complete; `b21d3d1`                                                               |
+| **2.5.7.3 WP1** | Celery app, task, publisher, process context, lifecycle signals and settings                                                              | Complete; `5617ef2`                                                               |
+| **2.5.7.3 WP2** | Operator dispatch and readiness CLIs                                                                                                         | Complete; `2032c9c`                                                               |
+| **2.5.7.3 WP3** | Broker-backed worker integration and PostgreSQL runtime verification                                                                       | Not started                                                                       |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                              | Planned                                                              |
 | **2.7**   | Job alerts and notifications                                                                                                              | Planned                                                              |
 
@@ -250,14 +276,19 @@ The term **manual ATS URL ingestion** refers to submitting a supported Greenhous
 
 Generic JSON-LD `JobPosting` extraction, OpenGraph extraction, and arbitrary career-page scraping are not implemented by the supported-ATS resolver.
 
-### Latest user-reported regression evidence — recorded 23 December 2026 (execution timestamp not supplied)
+### Latest user-reported regression evidence — 28 December 2026
 
 The user reported these runs used the isolated `jobsprint_test` database. The documentation assistant did not execute them.
 
-- Full backend regression: **1,100 passed, 0 failed, 0 skipped, 20 non-fatal warnings**.
-- Focused Unit 4 tests (stale-run reconciliation service and CLI): **60 passed, 0 failed, 0 skipped, 3 non-fatal warnings**.
-- Commit `154663c` (`feat(discovery): add stale run reconciliation CLI`) is the recorded application baseline; Phase 2.5.6 Units 1–4 are reported committed and pushed, with Unit 5 documentation in progress.
-- Migration head remains `0007`; no migration was introduced by Units 1–4. The public Jobs API route list is unchanged.
+- WP1 worker tests: **103 passed**.
+- Dispatch/worker-boundary regression tests (SourceDispatchService, DiscoveryWorkerBoundary, DiscoveryRuntime): **96 passed, 7 skipped**.
+- WP2 focused CLI tests: **44 passed, 2 warnings**.
+- WP2 Python compilation passed for all four added files.
+- General full backend regression: **1,330 passed, 27 skipped, 28 warnings in 492.63 seconds**. PostgreSQL-gated tests were skipped because this run did not have `JOBSPRINT_TEST_DATABASE_URL` configured.
+- PostgreSQL integration subset: **25 passed, 1,332 deselected, 28 warnings in 25.34 seconds** against dedicated `jobsprint_test`.
+- Live readiness smoke check returned `READINESS_OK revision=0008` against `jobsprint_test`.
+- Commit `2032c9c` (`feat(discovery): add dispatch and readiness CLIs`) is the recorded application baseline. Phase 2.5.7.3 WP1 is `5617ef2`; WP2 is `2032c9c`; WP3 is not started.
+- Migration head is `0008`. The public Jobs API route list is unchanged.
 
 ### Historical regression evidence — 20 December 2026
 
