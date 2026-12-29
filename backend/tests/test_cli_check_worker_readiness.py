@@ -226,6 +226,10 @@ def test_timeout_bounds_retries_with_actual_check(monkeypatch: pytest.MonkeyPatc
     )
     assert code == 1
     assert "timed out" in err.lower()
+    assert check_worker_readiness._OLDER in err
+    assert check_worker_readiness._CONNECTION not in err
+    assert err.count(check_worker_readiness._OLDER) == 1
+    assert err.count(check_worker_readiness._TIMEOUT) == 1
     assert attempts == 2
     assert len(engines) == 2
     assert all(engine.dispose_calls == 1 for engine in engines)
@@ -234,6 +238,114 @@ def test_timeout_bounds_retries_with_actual_check(monkeypatch: pytest.MonkeyPatc
         and engine.kwargs["connect_args"]["connect_timeout"] >= 1
         for engine in engines
     )
+
+
+def test_persistent_connection_failure_reports_condition_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    clock = FakeClock()
+    settings = SimpleNamespace(
+        DATABASE_URL="postgresql+psycopg2://user:pass@db/jobsprint",
+        WORKER_READINESS_TIMEOUT_SECONDS=2.0,
+        WORKER_READINESS_RETRY_INTERVAL_SECONDS=0.5,
+    )
+    engines: list[Engine] = []
+
+    class ConnectionFailureEngine(Engine):
+        def connect(self) -> "Connection":
+            self.connect_calls += 1
+            raise OperationalError(
+                None,
+                None,
+                OSError("private connection detail"),
+            )
+
+    def engine_factory(*args: Any, **kwargs: Any) -> Engine:
+        engine = ConnectionFailureEngine(clock)
+        engines.append(engine)
+        return engine
+
+    dependency = check_worker_readiness._Dependencies(
+        settings=settings,
+        engine_factory=engine_factory,
+        script_cls=lambda directory: Script(),
+        migration_cls=Migration,
+    )
+
+    code, out, err = run(
+        monkeypatch,
+        dependency,
+        [],
+        monotonic=clock,
+        sleep=lambda seconds: clock.advance(seconds),
+    )
+
+    assert code == 1
+    assert out == ""
+    assert err.splitlines() == [
+        check_worker_readiness._CONNECTION,
+        check_worker_readiness._TIMEOUT,
+    ]
+    assert "private connection detail" not in err
+    assert len(engines) == 3
+    assert all(engine.connect_calls == 1 for engine in engines)
+    assert all(engine.dispose_calls == 1 for engine in engines)
+
+
+def test_transient_older_revision_retries_until_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FakeClock()
+    script = Script()
+    engines: list[Engine] = []
+
+    class SequencedMigration:
+        calls = 0
+
+        @classmethod
+        def configure(cls, connection: Any) -> Context:
+            cls.calls += 1
+            return Context(("0007",) if cls.calls == 1 else ("0008",))
+
+    settings = SimpleNamespace(
+        DATABASE_URL="postgresql+psycopg2://user:pass@db/jobsprint",
+        WORKER_READINESS_TIMEOUT_SECONDS=3.0,
+        WORKER_READINESS_RETRY_INTERVAL_SECONDS=0.1,
+    )
+
+    def engine_factory(*args: Any, **kwargs: Any) -> Engine:
+        engine = Engine(clock)
+        engines.append(engine)
+        return engine
+
+    dependency = check_worker_readiness._Dependencies(
+        settings=settings,
+        engine_factory=engine_factory,
+        script_cls=lambda directory: script,
+        migration_cls=SequencedMigration,
+    )
+    monkeypatch.setattr(
+        check_worker_readiness,
+        "_script_directory",
+        lambda cls: script,
+    )
+
+    code, out, err = run(
+        monkeypatch,
+        dependency,
+        [],
+        monotonic=clock,
+        sleep=lambda seconds: clock.advance(seconds),
+    )
+
+    assert code == 0
+    assert out.strip() == "READINESS_OK revision=0008"
+    assert err == ""
+    assert SequencedMigration.calls == 2
+    assert len(engines) == 2
+    assert all(engine.dispose_calls == 1 for engine in engines)
 
 
 def test_connection_near_deadline_is_not_started(monkeypatch: pytest.MonkeyPatch) -> None:

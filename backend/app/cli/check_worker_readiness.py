@@ -298,6 +298,13 @@ def main(
     timeout = float(timeout)
     interval = float(interval)
     deadline = monotonic() + timeout
+    retry_messages = {
+        "missing": _MISSING,
+        "older": _OLDER,
+        "connection": _CONNECTION,
+        "timeout": _CONNECTION,
+    }
+    last_retry_message = _CONNECTION
     try:
         try:
             url = make_url(str(deps.settings.DATABASE_URL))
@@ -311,7 +318,7 @@ def main(
         while True:
             remaining = deadline - monotonic()
             if remaining < 1.0:
-                print(_CONNECTION, file=sys.stderr)
+                print(last_retry_message, file=sys.stderr)
                 print(_TIMEOUT, file=sys.stderr)
                 return EXIT_FAILURE
 
@@ -331,6 +338,7 @@ def main(
                 status = classify_engine_factory_exception(exc)
                 if status == "connection":
                     engine = None
+                    last_retry_message = retry_messages["connection"]
                 elif status == "timeout":
                     print(_CONNECTION, file=sys.stderr)
                     print(_TIMEOUT, file=sys.stderr)
@@ -363,7 +371,12 @@ def main(
                 if disposal_failed:
                     return EXIT_FAILURE
 
+                if status in retry_messages:
+                    last_retry_message = retry_messages[status]
+
                 if monotonic() >= deadline:
+                    if status in retry_messages:
+                        print(last_retry_message, file=sys.stderr)
                     print(_TIMEOUT, file=sys.stderr)
                     return EXIT_FAILURE
 
@@ -373,13 +386,8 @@ def main(
                 if status == "dialect":
                     print(_DIALECT, file=sys.stderr)
                     return EXIT_FAILURE
-                if status in ("missing", "older", "connection", "timeout"):
-                    message = {
-                        "missing": _MISSING,
-                        "older": _OLDER,
-                        "connection": _CONNECTION,
-                        "timeout": _CONNECTION,
-                    }[status]
+                if status in retry_messages:
+                    message = retry_messages[status]
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         print(message, file=sys.stderr)
@@ -399,7 +407,7 @@ def main(
 
             remaining = deadline - monotonic()
             if remaining <= 0:
-                print(_CONNECTION, file=sys.stderr)
+                print(last_retry_message, file=sys.stderr)
                 print(_TIMEOUT, file=sys.stderr)
                 return EXIT_FAILURE
             sleep(min(interval, remaining))
