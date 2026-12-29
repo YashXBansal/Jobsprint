@@ -198,7 +198,7 @@ jobs:
           CELERY_BROKER_URL: ""
         run: |
           set -euo pipefail
-          if output="$(pytest -q tests/integration/test_worker_broker_integration.py 2>&1)"; then
+          if output="$(python -m pytest -q --confcutdir=tests/integration tests/integration/test_worker_broker_integration.py 2>&1)"; then
             status=0
           else
             status=$?
