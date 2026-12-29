@@ -327,12 +327,158 @@ def _assert_sanitized_text(value: str, label: str) -> None:
     for unsafe_marker in (
         "Traceback (most recent call last)",
         "postgresql://",
+        "postgresql+",
         "password=",
         "claim_token=",
         "SELECT ",
     ):
         assert unsafe_marker.lower() not in value.lower(), (
             f"{label} included raw failure details or database configuration."
+        )
+
+
+def _without_expected_billiard_worker_lost_traceback(logs: str) -> str:
+    signature = (
+        "billiard.exceptions.WorkerLostError: worker exited prematurely: "
+        "signal 9 (sigkill) job: 0."
+    )
+    traceback_marker = "traceback (most recent call last):"
+    wrapper_marker = "billiard.einfo.exceptionwithtraceback"
+    lowered_logs = logs.lower()
+    lowered_signature = signature.lower()
+    assert lowered_logs.count(lowered_signature) == 1, (
+        "First worker logs must contain exactly one expected Billiard "
+        "SIGKILL worker-loss diagnostic."
+    )
+    assert lowered_logs.count(wrapper_marker) == 1, (
+        "First worker logs must contain exactly one Billiard exception wrapper."
+    )
+
+    signature_start = lowered_logs.index(lowered_signature)
+    wrapper_start = lowered_logs.index(wrapper_marker)
+    traceback_positions: list[int] = []
+    position = lowered_logs.find(traceback_marker)
+    while 0 <= position < signature_start:
+        traceback_positions.append(position)
+        position = lowered_logs.find(
+            traceback_marker,
+            position + len(traceback_marker),
+        )
+
+    preceding_tracebacks = [
+        position for position in traceback_positions if position < wrapper_start
+    ]
+    following_tracebacks = [
+        position
+        for position in traceback_positions
+        if wrapper_start < position < signature_start
+    ]
+    assert preceding_tracebacks and following_tracebacks, (
+        "Expected Billiard worker-loss diagnostic must include traceback "
+        "sections around its exception wrapper."
+    )
+    traceback_start = preceding_tracebacks[-1]
+    nested_traceback_start = following_tracebacks[0]
+    expected_tracebacks = [
+        position
+        for position in traceback_positions
+        if traceback_start <= position < signature_start
+    ]
+    assert expected_tracebacks == [traceback_start, nested_traceback_start], (
+        "Expected exactly two traceback sections in the Billiard worker-loss "
+        "diagnostic."
+    )
+    assert traceback_start < wrapper_start < nested_traceback_start < signature_start
+
+    block_start = logs.rfind("\n", 0, traceback_start) + 1
+    signature_line_end = logs.find("\n", signature_start)
+    block_end = len(logs) if signature_line_end < 0 else signature_line_end + 1
+    closing_line = logs[block_end:].splitlines(keepends=True)
+    if closing_line and closing_line[0].strip() in {'"""', "'''"}:
+        block_end += len(closing_line[0])
+
+    traceback_block = logs[block_start:block_end]
+    lowered_block = traceback_block.lower()
+    assert lowered_block.count(traceback_marker) == 2, (
+        "Expected exactly two traceback markers in the Billiard worker-loss block."
+    )
+    _assert_sanitized_text(
+        lowered_block.replace(
+            traceback_marker,
+            "Expected Billiard SIGKILL worker-loss traceback.",
+        ),
+        "Expected Billiard worker-loss diagnostic",
+    )
+    return logs[:block_start] + logs[block_end:]
+
+
+def test_billiard_worker_lost_traceback_allowance_is_narrow() -> None:
+    signature = (
+        "billiard.exceptions.workerlosterror: worker exited prematurely: "
+        "signal 9 (sigkill) job: 0."
+    )
+    expected_log = (
+        "before diagnostic\n"
+        "Traceback (most recent call last):\n"
+        "  File \"billiard/pool.py\", line 42\n"
+        "billiard.einfo.ExceptionWithTraceback:\n"
+        '"""\n'
+        "Traceback (most recent call last):\n"
+        "  File \"billiard/pool.py\", line 84\n"
+        f"{signature}\n"
+        '"""\n'
+        "after diagnostic\n"
+    )
+    filtered_log = _without_expected_billiard_worker_lost_traceback(expected_log)
+    assert filtered_log == "before diagnostic\nafter diagnostic\n"
+    _assert_sanitized_text(filtered_log, "Filtered Billiard worker-loss output")
+    case_variant = (
+        expected_log.replace("Traceback", "traceback")
+        .replace("ExceptionWithTraceback", "exceptionwithtraceback")
+        .replace(
+            "billiard.exceptions.workerlosterror",
+            "billiard.exceptions.WorkerLostError",
+        )
+    )
+    assert (
+        _without_expected_billiard_worker_lost_traceback(case_variant)
+        == filtered_log
+    )
+
+    unrelated_traceback = (
+        "Traceback (most recent call last):\n"
+        "ValueError: unexpected application failure\n"
+    )
+    with pytest.raises(AssertionError):
+        _assert_sanitized_text(
+            _without_expected_billiard_worker_lost_traceback(
+                unrelated_traceback + expected_log
+            ),
+            "Output with an unrelated traceback",
+        )
+
+    for unsafe_marker in (
+        "postgresql://db.example/jobsprint",
+        "postgresql+psycopg2://db.example/jobsprint",
+        "password=secret",
+        "claim_token=secret",
+        "SELECT * FROM source_dispatch_claims",
+    ):
+        unsafe_log = expected_log.replace(
+            '  File "billiard/pool.py", line 42',
+            f"  {unsafe_marker}",
+        )
+        with pytest.raises(AssertionError):
+            _without_expected_billiard_worker_lost_traceback(unsafe_log)
+
+    with pytest.raises(AssertionError):
+        _without_expected_billiard_worker_lost_traceback(
+            expected_log.replace("signal 9 (sigkill)", "signal 15 (sigterm)")
+        )
+    with pytest.raises(AssertionError):
+        _assert_sanitized_text(
+            "postgresql+psycopg2://db.example/jobsprint",
+            "Driver-qualified database URL",
         )
 
 
@@ -1339,20 +1485,31 @@ def test_acknowledgement_loss_expires_and_reclaims_claim(
     )
     _assert_secret_absent(old_claim.claim_token, logs, "Acknowledgement-loss worker logs")
     _assert_secret_absent(new_claim.claim_token, logs, "Reclaimed worker logs")
-    _assert_secret_absent(
-        old_claim.claim_token,
+    dispatcher_output = (
         (first_cli.stdout or "")
         + (first_cli.stderr or "")
         + (second_cli.stdout or "")
-        + (second_cli.stderr or ""),
+        + (second_cli.stderr or "")
+    )
+    _assert_secret_absent(
+        old_claim.claim_token,
+        dispatcher_output,
         "Acknowledgement-loss dispatcher output",
+    )
+    _assert_secret_absent(
+        new_claim.claim_token,
+        dispatcher_output,
+        "Acknowledgement-loss dispatcher output",
+    )
+    first_worker_logs_without_expected_loss = (
+        _without_expected_billiard_worker_lost_traceback(first_worker_logs)
     )
     _assert_sanitized_text(
         (first_cli.stdout or "")
         + (first_cli.stderr or "")
         + (second_cli.stdout or "")
         + (second_cli.stderr or "")
-        + first_worker_logs
+        + first_worker_logs_without_expected_loss
         + logs,
         "Acknowledgement-loss CLI and worker output",
     )
@@ -1758,6 +1915,7 @@ def test_process_child_termination_keeps_host_signal_path(
 
 __all__ = [
     "test_acknowledgement_loss_expires_and_reclaims_claim",
+    "test_billiard_worker_lost_traceback_allowance_is_narrow",
     "test_container_child_termination_uses_container_pid_namespace",
     "test_duplicate_broker_delivery_has_one_run_and_no_duplicate_ingestion",
     "test_one_shot_dispatch_executes_once_in_real_worker_and_redacts",
