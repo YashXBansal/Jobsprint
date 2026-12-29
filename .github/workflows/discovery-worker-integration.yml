@@ -1,0 +1,213 @@
+name: Discovery worker broker integration
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  broker-integration:
+    name: Mandatory discovery worker broker integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: jobsprint_test
+          POSTGRES_USER: jobsprint
+          POSTGRES_PASSWORD: jobsprint_ci_password
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd "pg_isready -U jobsprint -d jobsprint_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 16379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend requirements
+        working-directory: backend
+        run: python -m pip install -r requirements.txt
+
+      - name: Build and verify the real worker image
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          docker build --file Dockerfile --tag jobsprint-backend:test .
+          docker run --rm --entrypoint python jobsprint-backend:test -c "from pathlib import Path; required = (Path('/app/tests/integration/worker_bootstrap.py'), Path('/app/tests/integration/fake_connector.py')); missing = [str(path) for path in required if not path.is_file()]; assert not missing, f'Missing integration worker files: {missing}'; print('Verified integration bootstrap and fake connector in jobsprint-backend:test')"
+
+      - name: Migrate primary test database through revision 0008
+        working-directory: backend
+        env:
+          APP_ENV: test
+          DATABASE_URL: "postgresql+psycopg2://jobsprint:jobsprint_ci_password@127.0.0.1:15432/jobsprint_test"
+          PGHOST: 127.0.0.1
+          PGPORT: "15432"
+          PGUSER: jobsprint
+          PGPASSWORD: jobsprint_ci_password
+          PGDATABASE: jobsprint_test
+        run: |
+          set -euo pipefail
+          alembic upgrade 0008
+          python - <<'PY'
+          import os
+          import psycopg2
+
+          connection = psycopg2.connect(
+              host=os.environ["PGHOST"],
+              port=os.environ["PGPORT"],
+              user=os.environ["PGUSER"],
+              password=os.environ["PGPASSWORD"],
+              dbname=os.environ["PGDATABASE"],
+          )
+          try:
+              with connection.cursor() as cursor:
+                  cursor.execute(
+                      "SELECT current_database(), version_num FROM alembic_version"
+                  )
+                  revisions = cursor.fetchall()
+          finally:
+              connection.close()
+          if revisions != [("jobsprint_test", "0008")]:
+              raise SystemExit(
+                  f"Primary database identity/revision mismatch: {revisions!r}"
+              )
+          print("Verified jobsprint_test is at Alembic revision 0008")
+          PY
+
+      - name: Create the separate pre-0008 database
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "15432"
+          PGUSER: jobsprint
+          PGPASSWORD: jobsprint_ci_password
+          PGDATABASE: postgres
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import psycopg2
+
+          connection = psycopg2.connect(
+              host=os.environ["PGHOST"],
+              port=os.environ["PGPORT"],
+              user=os.environ["PGUSER"],
+              password=os.environ["PGPASSWORD"],
+              dbname=os.environ["PGDATABASE"],
+          )
+          connection.autocommit = True
+          try:
+              with connection.cursor() as cursor:
+                  cursor.execute(
+                      "CREATE DATABASE jobsprint_test_pre_0008 OWNER jobsprint"
+                  )
+          finally:
+              connection.close()
+          print("Created isolated jobsprint_test_pre_0008 database")
+          PY
+
+      - name: Migrate and verify the pre-0008 database
+        working-directory: backend
+        env:
+          APP_ENV: test
+          DATABASE_URL: "postgresql+psycopg2://jobsprint:jobsprint_ci_password@127.0.0.1:15432/jobsprint_test_pre_0008"
+          PGHOST: 127.0.0.1
+          PGPORT: "15432"
+          PGUSER: jobsprint
+          PGPASSWORD: jobsprint_ci_password
+          PGDATABASE: jobsprint_test_pre_0008
+        run: |
+          set -euo pipefail
+          alembic upgrade 0007
+          python - <<'PY'
+          import os
+          import psycopg2
+
+          connection = psycopg2.connect(
+              host=os.environ["PGHOST"],
+              port=os.environ["PGPORT"],
+              user=os.environ["PGUSER"],
+              password=os.environ["PGPASSWORD"],
+              dbname=os.environ["PGDATABASE"],
+          )
+          try:
+              with connection.cursor() as cursor:
+                  cursor.execute(
+                      "SELECT current_database(), version_num FROM alembic_version"
+                  )
+                  revisions = cursor.fetchall()
+                  cursor.execute(
+                      "SELECT to_regclass('public.job_sources') IS NOT NULL, "
+                      "to_regclass('public.source_dispatch_claims') IS NULL, "
+                      "NOT EXISTS (SELECT 1 FROM information_schema.columns "
+                      "WHERE table_schema = 'public' AND table_name = 'job_sources' "
+                      "AND column_name = 'dispatch_eligible_at')"
+                  )
+                  old_schema_checks = cursor.fetchone()
+          finally:
+              connection.close()
+          if revisions != [("jobsprint_test_pre_0008", "0007")]:
+              raise SystemExit(
+                  f"Old-schema database identity/revision mismatch: {revisions!r}"
+              )
+          if old_schema_checks != (True, True, True):
+              raise SystemExit(
+                  "Pre-0008 schema verification failed: "
+                  f"{old_schema_checks!r}"
+              )
+          print(
+              "Verified jobsprint_test_pre_0008 is at revision 0007 "
+              "without revision-0008 objects"
+          )
+          PY
+
+      - name: Run mandatory broker integration module
+        working-directory: backend
+        env:
+          APP_ENV: test
+          JOBSPRINT_TEST_DATABASE_URL: "postgresql+psycopg2://jobsprint:jobsprint_ci_password@127.0.0.1:15432/jobsprint_test"
+          JOBSPRINT_TEST_OLD_SCHEMA_DATABASE_URL: "postgresql+psycopg2://jobsprint:jobsprint_ci_password@127.0.0.1:15432/jobsprint_test_pre_0008"
+          JOBSPRINT_TEST_REDIS_URL: redis://127.0.0.1:16379/15
+          CELERY_DISCOVERY_QUEUE: discovery.dispatch.integration-test
+          # The harness supplies the protected test URL to each CLI/worker subprocess.
+          # Keep parent settings detached to satisfy its DB isolation guard.
+          DATABASE_URL: ""
+          REDIS_URL: ""
+          CELERY_BROKER_URL: ""
+        run: |
+          set -euo pipefail
+          if output="$(pytest -q tests/integration/test_worker_broker_integration.py 2>&1)"; then
+            status=0
+          else
+            status=$?
+          fi
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if grep -Eiq '[0-9]+ skipped' <<<"$output"; then
+            echo "Required broker integration tests must not be skipped." >&2
+            exit 1
+          fi
