@@ -1097,6 +1097,7 @@ def test_acknowledgement_loss_expires_and_reclaims_claim(
     worker: Optional[WorkerHandle] = None
     unacked_index_before = _unacked_index_members(redis_harness)
     killed_child_pid: Optional[int] = None
+    original_worker_container_id: Optional[str] = None
     with pg.source_row_lock(source_id) as source_lock:
         remaining_authorization = _claim_expiry_remaining_seconds(pg, source_id)
         assert (
@@ -1114,6 +1115,10 @@ def test_acknowledgement_loss_expires_and_reclaims_claim(
             extra_env=ack_worker_env,
             network="host",
             timeout_seconds=observation_window,
+        )
+        original_worker_container_id = worker.container_id
+        assert original_worker_container_id, (
+            "Initial acknowledgement-loss worker did not report its container ID."
         )
         remaining = observation_deadline - time.monotonic()
         assert remaining > 0, "Worker startup exceeded the acknowledgement observation window."
@@ -1289,9 +1294,12 @@ def test_acknowledgement_loss_expires_and_reclaims_claim(
         extra_env=ack_worker_env,
         diagnostics=lambda: _diagnostics(pg, redis_harness, None, source_id),
     )
+    assert worker.container_id, "Replacement worker did not report its container ID."
+    assert worker.container_id != original_worker_container_id, (
+        "Replacement worker unexpectedly reused the original container ID."
+    )
     wait_until(
-        lambda: bool(worker.child_pids())
-        and killed_child_pid not in worker.child_pids(),
+        lambda: worker.is_running() and bool(worker.child_pids()),
         timeout=20.0,
         interval=_POLL_INTERVAL_SECONDS,
         description="fresh prefork child after child loss",
