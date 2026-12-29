@@ -6,13 +6,13 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 ## Current Project Status
 
-**Documentation snapshot:** 28 December 2026
+**Documentation snapshot:** 29 December 2026
 
-**Latest application commit recorded in this documentation update:** `2032c9c` — `feat(discovery): add dispatch and readiness CLIs`.
+**Current merged baseline:** `b665e2b` — `Merge pull request #1 from YashXBansal/validation/wp3-broker-integration`. PR #1 merged the Phase 2.5.7.3 WP3 broker-integration work into `main` on 29 December 2026.
 
-**Phase 2.5.7.3 status:** WP1 — Celery Worker Foundation is complete at `5617ef2`; WP2 — Operator Dispatch CLI and Worker Readiness CLI is complete at `2032c9c`; WP3 — broker-backed worker integration and runtime verification is planned and not started.
+**Phase 2.5.7.3 status:** WP1 — Celery Worker Foundation (`5617ef2`), WP2 — Operator Dispatch CLI and Worker Readiness CLI (`2032c9c`), and WP3 — broker-backed worker integration/runtime verification are complete. WP3 was merged through PR #1; merge commit `b665e2b` is the current `main` baseline.
 
-**Recent backend discovery milestones:** Phase 2.5.6 Units 1–4 are `875e498`, `ddcf865`, `0e1d164`, and `154663c`; Unit 5 is complete at `518d263`; test-infrastructure commit `5a2e1d7` remains separate. Phase 2.5.7.1 is `adc8537` (Celery-independent worker execution boundary), 2.5.7.2 is `b21d3d1` (durable source selection/dispatch), and 2.5.7.3 WP1/WP2 are `5617ef2` and `2032c9c`.
+**Recent backend discovery milestones:** Phase 2.5.6 Units 1–4 are `875e498`, `ddcf865`, `0e1d164`, and `154663c`; Unit 5 is complete at `518d263`; test-infrastructure commit `5a2e1d7` remains separate. Phase 2.5.7.1 is `adc8537` (Celery-independent worker execution boundary), 2.5.7.2 is `b21d3d1` (durable source selection/dispatch), and Phase 2.5.7.3 WP1/WP2 are `5617ef2` and `2032c9c`; WP3 is included in merge commit `b665e2b`.
 
 **Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). Earlier backend discovery milestones remain `895c119` (in-process board discovery) and `34a3a88` (distributed source lease lifecycle).
 
@@ -27,6 +27,15 @@ The repository is developed in dependency-ordered phases. This README distinguis
 - **General full backend regression:** 1,330 passed, 27 skipped, 28 warnings in 492.63 seconds. This run did not have `JOBSPRINT_TEST_DATABASE_URL` configured, so PostgreSQL-gated tests were skipped.
 - **PostgreSQL integration subset:** 25 passed, 1,332 deselected, 28 warnings in 25.34 seconds with `pytest -q -m pg -rs` against dedicated `jobsprint_test`.
 - **Live readiness smoke:** `check_worker_readiness` returned `READINESS_OK revision=0008` against `jobsprint_test`.
+
+**WP3 Linux broker-integration verification (29 December 2026):**
+
+- The required GitHub Actions job **Mandatory discovery worker broker integration** succeeded for the WP3 pull request and the subsequent push-triggered run on `main`.
+- The successful job built the backend worker image, migrated isolated PostgreSQL databases (`jobsprint_test` at revision `0008` and a separate pre-`0008` database), started Redis, and ran the mandatory integration module using the real Linux Docker/prefork worker path.
+- The integration module contains 11 test cases. The workflow explicitly fails if the module reports skipped tests; the successful run therefore validates the complete module rather than a skipped Linux-only scenario.
+- Coverage includes real dispatch/worker execution, duplicate delivery, acknowledgement-loss and claim reclaim/fencing, stale-run reconciliation, test-only child-side fake connector injection, publisher/log redaction, ambiguous broker failure, readiness gating, and process/container child termination.
+- PR #1 was merged into `main` as `b665e2b`; the post-merge push-triggered Actions check also displayed a successful result.
+- This verifies the integration path in CI. It does not establish a production deployment, recurring dispatch schedule, live-provider certification, or exactly-once broker delivery.
 
 **Earlier Phase 2.5.6 verification (recorded in the previous documentation snapshot; exact execution date not recorded).**
 
@@ -80,8 +89,9 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.5.6 Units 1–5 — Operational reliability:** complete and pushed. Units 1–4 add cleanup/disposition, graceful CLI shutdown, stale-run reconciliation service, and the one-shot reconciliation CLI; Unit 5 documentation and regression recording is complete at `518d263`.
 - **Phase 2.5.7.1 — Worker execution boundary:** complete and pushed in `adc8537532fd3f5a6646551cb3bf0bf0c4e6af0e`; it is Celery-independent and provides lazy process-local runtime reuse, non-blocking one-source-at-a-time admission, sanitized summaries, fail-closed cleanup behavior, heartbeat liveness verification, and `may_dispose_engine()` as a safety gate.
 - **Phase 2.5.7.2 — Source selection and dispatch:** complete and pushed in `b21d3d1beef2878674fb00c67e8cd98fddbd8e52`; it adds `SourceDispatchService`, durable dispatch claims, fair eligible-source selection, dispatch versioning/fencing, and dispatch-aware execution through `DiscoveryWorkerBoundary`. Migration `0008` belongs to this milestone.
-- **Phase 2.5.7.3 WP1 — Celery worker foundation:** complete in `5617ef2`; the repository now contains a Celery application, dispatch publisher, discovery task, PID-safe process context, lightweight lifecycle signal receivers, and worker configuration. This is foundation code, not evidence of a deployed operational worker.
+- **Phase 2.5.7.3 WP1 — Celery worker foundation:** complete in `5617ef2`; it introduced the Celery application, dispatch publisher, discovery task, PID-safe process context, lightweight lifecycle signal receivers, and worker configuration. WP1 alone was foundation code; WP3 subsequently connected and verified the real broker-backed execution path in Linux CI.
 - **Phase 2.5.7.3 WP2 — Operator dispatch and readiness:** complete in `2032c9c`; `dispatch_sources` is a one-shot dispatch CLI and `check_worker_readiness` is a read-only PostgreSQL/Alembic startup gate. It does not provide scheduling or HTTP endpoints.
+- **Phase 2.5.7.3 WP3 — Broker-backed worker integration:** complete and merged in PR #1 (`b665e2b`). The required Linux GitHub Actions job passed with a real Redis broker, PostgreSQL test databases, the built worker image, and an actual prefork worker container. The integration suite verifies claim consumption, duplicate delivery protection, acknowledgement-loss recovery, fencing, reconciliation, readiness gating, and redaction.
 - **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.6 Units 1–5 did not add backend HTTP routes or database migrations. Migration `0008` was introduced later by Phase 2.5.7.2. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
 
 ### Current milestone and remaining work
@@ -93,16 +103,17 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.5.1–2.5.4:** complete — ATS board-fetch primitives, manifest-driven source registry/CLI, in-process board discovery, and distributed source execution leases with heartbeat/fencing.
 - **Phase 2.5.5:** complete — shared runtime composition, read-only discovery preview, and one-shot discovery CLI.
 - **Phase 2.5.6 Units 1–5:** complete — Units 1–4 add BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and CLI; Unit 5 documentation and regression record is complete at `518d263`.
-- **Latest application commit recorded here:** `2032c9c` — `feat(discovery): add dispatch and readiness CLIs`.
-- **Phase 2.5 remains in progress.** Discovery, lease coordination, preview, and reconciliation are explicitly invoked in-process services/operator CLIs. Stale-run reconciliation is a manual, one-shot, state-changing operation; it does not process subsequent pages automatically. A recurring scheduler, dedicated discovery worker/deployment, transactional-outbox producer/dispatcher, automatic recovery of live-but-stuck executions, automatic posting-closure/reopening policy, and broad live-provider certification are not yet implemented. A live heartbeat can continue renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease rather than reclaiming it.
-- **Next engineering scope within Phase 2.5:** design and implement the scheduled runtime and outbox lifecycle, then separately specify and approve posting availability/closure semantics and repeatable live-provider verification.
+- **Current merged baseline:** `b665e2b` — WP3 merged into `main` through PR #1.
+- **Phase 2.5.7.3:** WP1, WP2, and WP3 are complete. A dedicated `discovery-worker` service is defined in Docker Compose, and the real Linux prefork execution path is verified by the mandatory GitHub Actions job.
+- **Phase 2.5 remains in progress.** Broker-backed execution is implemented and CI-validated, but dispatch is still initiated through the one-shot `dispatch_sources` CLI. There is no recurring scheduler/cadence for dispatch or reconciliation, and no automatic pagination of the reconciliation CLI. The transactional-outbox table exists, but its producer/dispatcher lifecycle is not operational. Automatic recovery of live-but-stuck executions, automatic posting-closure/reopening policy, and broad live-provider certification also remain outstanding. A live heartbeat can continue renewing a lease while the main execution thread is stuck; reconciliation must defer that active lease.
+- **Next engineering scope within Phase 2.5:** specify the scheduled dispatch/reconciliation runtime and outbox lifecycle; separately define evidence-based posting availability/closure semantics and repeatable live-provider verification.
 - **Phase 2.6:** candidate-job matching and relevance ranking — planned after automated ingestion is operational.
 - **Phase 2.7:** job alerts and notifications — planned.
 - **Later:** application preparation/tracking and human-approved application automation — planned; automatic submission is not implemented.
 - **Remaining geographic work:** GeoNames alternate-name import, authoritative ISO 3166-2 crosswalk verification, broader location-string resolution/ambiguity handling, and a separately authorized Admin2 policy.
 - **External ATS verification:** a single user-run manual-ingestion smoke test succeeded. Phase 2.5.3 discovery tests use mocked connector responses; repeatable live-provider reliability/rate-limit checks and recurring scheduled polls remain outstanding.
 
-> **Status rule:** the presence of a connector, table, DTO, lease, outbox row, or Celery dependency does not mean automated discovery is running. No production scheduler/worker/outbox dispatcher is claimed as operational. `closed_at IS NULL` is not proof that a job is currently open.
+> **Status rule:** the presence of a connector, table, DTO, lease, outbox row, or Celery dependency does not by itself mean automated discovery is scheduled. A Compose `discovery-worker` service and CI-validated broker execution path exist, but no recurring production dispatch scheduler or transactional-outbox dispatcher is claimed as operational. `closed_at IS NULL` is not proof that a job is currently open.
 
 ## Phase numbering and roadmap
 
@@ -127,7 +138,7 @@ The canonical sequence below preserves the frontend integration milestone **2.3*
 | **2.4.2** | Classification/provider filters and filter-aware pagination                                                                                   | Complete (`39bedf8`)                                                                                             |
 | **2.4.3** | Frontend job dossier                                                                                                                          | Complete (`d205f6a`)                                                                                             |
 | **2.4.4** | Catalogue/dossier integration and browser regression                                                                                          | Complete; browser-verified 15 December 2026                                                                      |
-| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **In progress** — one-shot service/CLI capabilities delivered; scheduled runtime remains                         |
+| **2.5**   | Automated Job Discovery & Ingestion                                                                                                           | **In progress** — broker-backed execution is verified; recurring scheduling/outbox lifecycle remains             |
 | **2.5.1** | ATS board-fetch and ingestion primitives                                                                                                      | Complete                                                                                                         |
 | **2.5.2** | Manifest-driven source registry and synchronization CLI                                                                                       | Complete                                                                                                         |
 | **2.5.3** | In-process board discovery, per-posting persistence, and `DiscoveryRun` telemetry                                                             | Complete; pushed in `895c119`                                                                                    |
@@ -138,7 +149,7 @@ The canonical sequence below preserves the frontend integration milestone **2.3*
 | **2.5.7.2** | Durable source selection, dispatch claims, and dispatch-aware execution                                                                  | Complete (`b21d3d1`)                                                                                             |
 | **2.5.7.3 WP1** | Celery worker foundation: app, task, publisher, process context, lifecycle signals, and worker settings                                  | Complete (`5617ef2`)                                                                                             |
 | **2.5.7.3 WP2** | Operator dispatch CLI and worker readiness CLI                                                                                            | Complete (`2032c9c`)                                                                                             |
-| **2.5.7.3 WP3** | Broker-backed worker integration and runtime verification                                                                                | Planned / not started                                                                                            |
+| **2.5.7.3 WP3** | Broker-backed worker integration and runtime verification                                                                                | Complete; merged in PR #1 (`b665e2b`), Linux CI passed on 29 December 2026                                       |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                                  | Planned                                                                                                          |
 | **2.7**   | Job alerts and notifications                                                                                                                  | Planned                                                                                                          |
 | **Later** | Human-approved application automation                                                                                                         | Planned                                                                                                          |
@@ -164,7 +175,7 @@ GeoNames dataset and importer details are supporting workstreams within the Phas
 
 The job domain includes `JobSource`, `Job`, `JobSourcePosting`, `JobSkill`, and `DiscoveryRun`. Later additive migrations provide source API region, requisition IDs, normalized posting snapshots, content-hash versioning, geographic places/aliases/regions, posting locations, remote eligibility, candidate location preferences, source-execution leases, and a transactional-outbox table.
 
-The current migration head is recorded as `0008`. Migration `0008_add_source_dispatch_claims_and_eligibility.py` belongs to Phase 2.5.7.2 and adds `dispatch_eligible_at` to source records plus the durable `source_dispatch_claims` table for broker-independent dispatch claims. It follows `0007`; it is not a migration introduced by Phase 2.5.7.3 WP1/WP2. The existence of worker code, lease/outbox tables, or broker configuration does not mean a worker, dispatcher, scheduler, or outbox lifecycle is operational.
+The current migration head is recorded as `0008`. Migration `0008_add_source_dispatch_claims_and_eligibility.py` belongs to Phase 2.5.7.2 and adds `dispatch_eligible_at` to source records plus the durable `source_dispatch_claims` table for broker-independent dispatch claims. It follows `0007`; Phase 2.5.7.3 WP1–WP3 required no additional migration. The worker runtime is now present in Docker Compose and its broker-backed execution path is CI-validated. The separate existence of the transactional-outbox table does not mean an outbox producer/dispatcher or recurring scheduler is operational.
 
 #### ATS connector adapters
 
@@ -174,7 +185,7 @@ The provider connector layer uses `BaseConnector`, `RawJobPosting`, and `Connect
 - **Lever:** public postings API support for global and EU regions, pagination, compensation parsing, and individual posting retrieval.
 - **Ashby:** public job-board retrieval and exact canonical posting URL lookup. Ashby records may have `external_job_id = None`; the model permits this and canonical URL is the alternative posting identity.
 
-The adapters are service-layer components, not HTTP endpoints. The Phase 2.5.3 `BoardDiscoveryService` now orchestrates board-level retrieval and persistence in-process; there is still no public bulk-discovery HTTP route or recurring scheduler/worker. The separate manual-ingestion HTTP flow and frontend catalogue are described in Phases 2.2–2.4. Connector and discovery tests mock HTTP responses.
+The adapters are service-layer components, not HTTP endpoints. The Phase 2.5.3 `BoardDiscoveryService` orchestrates board-level retrieval and persistence in-process and is also invoked through the WP3 Celery worker boundary. There is still no public bulk-discovery HTTP route or recurring dispatch scheduler. The separate manual-ingestion HTTP flow and frontend catalogue are described in Phases 2.2–2.4. WP3 CI uses a deterministic fake connector; broad live-provider certification remains pending.
 
 #### Normalization and entry-level classification
 
@@ -262,7 +273,7 @@ Verification (10 December 2026):
 - PostgreSQL concurrency and bounded-retry tests passed.
 - Historical full backend regression at the 11 December 2026 checkpoint: 575 passed, 0 failed, 3 warnings. Later backend verification is recorded in the current status and verification sections above; this 11 December figure is historical.
 
-A single user-run live manual-ingestion smoke test against a supported ATS posting succeeded, including idempotent duplicate handling; broad external-provider certification is not claimed. In-process board discovery is implemented in Phase 2.5.3; recurring scheduling, dedicated worker execution, and background orchestration remain outstanding. The initial frontend integration is Phase 2.3; the expanded catalogue/dossier delivery is Phase 2.4.
+A single user-run live manual-ingestion smoke test against a supported ATS posting succeeded, including idempotent duplicate handling; broad external-provider certification is not claimed. In-process board discovery is implemented in Phase 2.5.3, and WP3 later added the broker-backed worker execution path. Recurring dispatch scheduling and background orchestration remain outstanding. The initial frontend integration is Phase 2.3; the expanded catalogue/dossier delivery is Phase 2.4.
 
 ### Phase 2.3 — Frontend Job Discovery Integration (initial milestone; complete)
 
@@ -360,7 +371,7 @@ Verification on 16 December 2026:
 
 - Focused command covering board discovery, ingestion, source registry, and registry CLI tests: **153 passed, 0 failed, 2 warnings**.
 - Full backend suite: **720 passed, 2 skipped, 0 failed, 3 warnings**.
-- The 2.5.3 implementation is an in-process service, not a scheduled job or HTTP endpoint. Phase 2.5.4 adds lease coordination, but no dedicated discovery worker, scheduler, or transactional-outbox dispatcher is operational yet.
+- The Phase 2.5.3 implementation is an in-process service, not a scheduled job or HTTP endpoint. Phase 2.5.4 added lease coordination. Phase 2.5.7.3 WP3 later connected this service to the Celery worker runtime and added the Compose `discovery-worker` service; recurring dispatch scheduling and the transactional-outbox producer/dispatcher lifecycle remain unimplemented.
 
 #### Phase 2.5.4 — Distributed source execution coordination (complete; `34a3a88`)
 
@@ -381,7 +392,7 @@ Historical verification on 20 December 2026:
 - Commit `34a3a88` (`feat(discovery): add distributed source lease lifecycle`) was pushed to `origin/main`.
 - Subsequent Phase 2.5.5 and 2.5.6 work is documented below. No HTTP route or migration was added through Phase 2.5.6 Units 1–4.
 
-The 2.5.3 discovery implementation is an in-process service, not a scheduled job or HTTP endpoint. Phase 2.5.4 added lease coordination. Phase 2.5.5 subsequently added a shared composition helper and operator CLIs; these remain explicitly invoked. No dedicated discovery worker, recurring scheduler, or transactional-outbox dispatcher is operational.
+The Phase 2.5.3 discovery service remains callable in-process, and the Phase 2.5.5/2.5.6 operator CLIs remain explicitly invoked. WP3 adds the dedicated Celery worker runtime and Docker Compose service for broker-backed execution. The dispatch CLI is still one-shot: no recurring scheduler is configured, and no transactional-outbox producer/dispatcher is operational.
 
 #### Phase 2.5.5 — Production composition (complete; `01b3ee9`, `f8ec267`, `e01bfdd`)
 
@@ -463,6 +474,7 @@ Reconciliation exit codes: `0` no failed or deferred candidates (including empty
 
 | Commit | Description |
 | ------ | ----------- |
+| `b665e2b` | `Merge pull request #1 from YashXBansal/validation/wp3-broker-integration` — WP3 merged; required Linux CI passed |
 | `5617ef2` | `feat(discovery): add Celery worker foundation` |
 | `2032c9c` | `feat(discovery): add dispatch and readiness CLIs` |
 | `518d263` | `docs(discovery): document phase 2.5.6 reliability` |
@@ -478,6 +490,7 @@ Source registry synchronization (`sync_sources`), in-process discovery (`discove
 - `reconcile_runs` reconciles one bounded page of eligible stale running records; it does not dispatch new work.
 - `dispatch_sources` claims and publishes one dispatch batch through the existing `SourceDispatchService` and `CeleryDispatchPublisher`; it does not start a Celery worker or scheduler.
 - `check_worker_readiness` is a separate short-lived read-only process that verifies PostgreSQL and Alembic revision compatibility before a worker parent starts.
+- `discovery-worker` is the separate Docker Compose service that passes the readiness gate and then runs the Celery worker to consume the configured queue; it is not started by `dispatch_sources`.
 
 Dispatch operator usage:
 
@@ -511,7 +524,7 @@ docker compose exec backend python -m app.cli.check_worker_readiness
 | Cache / broker infrastructure | Redis 7                                                                                                              |
 | HTTP connectors               | `httpx`                                                                                                              |
 | Resume extraction             | PyMuPDF, `python-docx`                                                                                               |
-| Async task dependency         | Celery is installed; a dedicated worker service is not shown in the inspected Compose configuration                  |
+| Async task execution          | Celery 5.4.0 worker is defined as the Docker Compose `discovery-worker` service; dispatch remains operator-triggered   |
 | Container orchestration       | Docker Compose                                                                                                       |
 
 ## Repository Layout (key paths)
@@ -549,6 +562,8 @@ JobSprint/
 │   │       └── entry_level_classifier.py
 │   ├── data/sources/           # source registry manifest/example
 │   └── tests/
+│       └── integration/         # real Redis/Celery/PostgreSQL broker integration harness
+├── .github/workflows/           # mandatory discovery worker broker integration CI
 └── frontend/
     └── src/app/
 ```
@@ -574,6 +589,21 @@ Start the services:
 ```bash
 docker compose up --build -d
 ```
+
+The Compose stack includes `discovery-worker`. Its startup command first runs the read-only PostgreSQL/Alembic readiness gate and only then starts the Celery worker. Inspect the worker after startup:
+
+```bash
+docker compose ps discovery-worker
+docker compose logs -f discovery-worker
+```
+
+The worker consumes messages from the configured discovery queue; it does **not** select sources by itself. Dispatch remains a separate one-shot operator action (after reviewing and synchronizing the intended source manifest):
+
+```bash
+docker compose exec backend python -m app.cli.dispatch_sources --limit 1
+```
+
+Do not put this command into a tight manual loop. Dispatch cadence and automated scheduling are a separate future work package.
 
 Apply migrations and inspect the current revision:
 
@@ -658,18 +688,19 @@ git diff --check
 git diff --cached --check
 ```
 
-## Remaining Phase 2.5.7.3 Work
+## Remaining Phase 2.5 Work
 
-- **WP3 — broker-backed worker integration:** start the real Redis/Celery prefork worker execution path, inject and verify existing discovery/runtime composition in worker children, and prove PostgreSQL-backed claim consumption, lease fencing, run creation, source health updates, duplicate delivery handling, acknowledgement-loss behavior, and graceful/unsafe shutdown. No WP3 runtime verification or dedicated worker deployment is complete today.
-- **Scheduling and runtime:** after WP3 integration is verified, add a scheduler and dedicated worker deployment/cadence if approved; define concurrency, process supervision, health checks, and operational observability.
-- **Transactional outbox:** implement the outbox producer/dispatcher lifecycle, delivery retries, idempotent consumers, and operational observability. The table exists, but no producer/dispatcher lifecycle is operational.
+Phase 2.5.7.3 WP1–WP3 is complete. The remaining work is operational automation and domain policy, not the broker-integration milestone:
+
+- **Scheduled dispatch and reconciliation runtime:** define the scheduler/trigger, dispatch cadence, bounded batch policy, reconciliation cadence and pagination ownership, leadership/duplicate-trigger behavior, process supervision, graceful shutdown, health checks, and operator visibility. The `discovery-worker` service consumes queued tasks, but `dispatch_sources` is still a one-shot CLI and is not scheduled. `reconcile_runs` is also a manual, state-changing one-shot CLI.
+- **Transactional outbox lifecycle:** implement and validate the outbox producer, publisher/dispatcher, retry/lease/claim policy, idempotent delivery semantics, observability, and recovery. The database table exists; a working producer/dispatcher lifecycle is not yet operational.
 - **Availability lifecycle:** define evidence-based posting verification and closure rules. A missed posting in one poll or a source outage must not automatically be treated as closed. Distinguish observed, stale/unverified, temporarily unavailable, and confirmed closed states; preserve `closed_at` until an explicit policy authorizes a transition.
-- **One-shot reconciliation and live-heartbeat limitation:** `reconcile_runs` is a manually invoked, state-changing operation that processes one bounded page and never automatically paginates, releases leases, or updates source health. A live heartbeat can keep renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease and must not reclaim it. There is no automatic recovery for live-but-stuck executions.
+- **One-shot reconciliation and live-heartbeat limitation:** `reconcile_runs` processes one bounded page per invocation and does not automatically paginate, release leases, or update source health. A live heartbeat can keep renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease and must not reclaim it. There is no automatic recovery for live-but-stuck executions.
 - **Known-board boundary:** the first automated version polls a curated registry of known company boards. Discovering entirely new companies and locating their ATS boards automatically is a separate later capability.
-- **External ATS certification:** extend the single successful manual-ingestion smoke test to repeatable provider-specific board-fetch and discovery tests that account for rate limits and transient failures. Current automated tests use mocked provider responses; successful mocked tests are not broad live-provider certification.
+- **External ATS certification:** extend the existing mocked connector/integration coverage and single successful manual-ingestion smoke test to repeatable provider-specific board-fetch and discovery checks under real rate limits, transient failures, empty-board responses, and partial posting failures. The WP3 CI fake connector intentionally makes no external ATS requests; CI passing is not broad live-provider certification.
 - **Phase 2.6 — Candidate-job matching and relevance ranking:** use confirmed candidate preferences/profile evidence and job attributes to explain why an opportunity is relevant. Do not merge job identities solely by `dedupe_key`.
 - **Phase 2.7 — Job alerts and notifications:** notify candidates about newly discovered and materially changed opportunities, with user-controlled preferences and deduplication.
 - **Later — Application workflow:** application preparation, tracking, resume tailoring, and human-approved submission. No autonomous application submission is implemented.
 - **Geographic work:** complete GeoNames alternate-name ingestion and authoritative ISO 3166-2 crosswalk verification; retain Admin2 import/re-parenting gates; implement deterministic location resolution with ambiguity/confidence handling and integrate remote-work mode/scope into live ATS ingestion.
 
-The roadmap is not a statement that these remaining items are already implemented.
+The roadmap is not a statement that these remaining items are already implemented. WP3 CI validates the broker execution path; it does not claim a production scheduler, live-provider certification, automatic outbox dispatch, or exactly-once delivery.
