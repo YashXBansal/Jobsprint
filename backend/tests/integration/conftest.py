@@ -1521,29 +1521,69 @@ class WorkerHandle:
             return text
         return ""
 
-    def container_top_pids(self) -> list[int]:
+    def container_child_pids(self) -> list[int]:
         if self.kind != "container" or not self.container_id:
             return []
+        state = self._container_state()
+        if state is None or not state.get("Running"):
+            return []
+
+        # Celery is launched directly as container PID 1; omit this exec probe.
+        script = (
+            "import os\n"
+            "children = {}\n"
+            "for entry in os.scandir('/proc'):\n"
+            "    if not entry.name.isdigit():\n"
+            "        continue\n"
+            "    pid = int(entry.name)\n"
+            "    if pid == os.getpid():\n"
+            "        continue\n"
+            "    try:\n"
+            "        stat_path = os.path.join(entry.path, 'stat')\n"
+            "        with open(stat_path, encoding='ascii') as stream:\n"
+            "            stat = stream.read()\n"
+            "        fields = stat.rsplit(')', 1)[1].split()\n"
+            "        ppid = int(fields[1])\n"
+            "    except (OSError, ValueError, IndexError):\n"
+            "        continue\n"
+            "    children.setdefault(ppid, []).append(pid)\n"
+            "found = []\n"
+            "stack = list(children.get(1, []))\n"
+            "seen = set()\n"
+            "while stack:\n"
+            "    pid = stack.pop()\n"
+            "    if pid in seen:\n"
+            "        continue\n"
+            "    seen.add(pid)\n"
+            "    found.append(pid)\n"
+            "    stack.extend(children.get(pid, []))\n"
+            "print('\\n'.join(str(pid) for pid in sorted(found)))\n"
+        )
         result = _run_docker(
-            ["top", self.container_id, "-eo", "pid"],
+            ["exec", self.container_id, "python", "-c", script],
             timeout=10.0,
         )
         if result.returncode != 0:
             raise RuntimeError(
-                f"Unable to list PIDs for worker container {self.name!r} "
-                f"(docker exit {result.returncode})."
+                f"Unable to list child PIDs inside worker container "
+                f"{self.name!r} (docker exec exit {result.returncode})."
             )
         pids: list[int] = []
         for line in (result.stdout or "").splitlines():
             token = line.strip()
-            if token.isdigit():
-                pids.append(int(token))
-        return pids
+            if not token:
+                continue
+            if not token.isdigit() or int(token) <= 1:
+                raise RuntimeError(
+                    f"Worker container {self.name!r} returned an invalid "
+                    "child PID list."
+                )
+            pids.append(int(token))
+        return sorted(set(pids))
 
     def child_pids(self) -> list[int]:
         if self.kind == "container":
-            parent = self.parent_pid
-            return sorted(pid for pid in self.container_top_pids() if pid != parent)
+            return self.container_child_pids()
         if self.kind != "process" or self.process is None:
             return []
         if os.name != "posix" or not Path("/proc").is_dir():
@@ -1584,12 +1624,66 @@ class WorkerHandle:
 
     def force_kill_child(self, pid: int) -> None:
         target = int(pid)
+        container_id = self.container_id
+        if self.kind == "container":
+            if not container_id:
+                raise RuntimeError(
+                    "Cannot terminate a child without a tracked worker container ID."
+                )
+            if not self.is_running():
+                raise RuntimeError(
+                    f"Cannot terminate child PID {target}: worker container "
+                    f"{self.name!r} is not running."
+                )
+
         current_children = set(self.child_pids())
         if target not in current_children:
             raise RuntimeError(
                 f"Refusing to force-kill PID {target}: it is not a tracked child "
                 f"of worker {self.name!r}."
             )
+        if self.kind == "container":
+            signal_script = (
+                "import os, signal, sys; "
+                "os.kill(int(sys.argv[1]), signal.SIGKILL)"
+            )
+            result = _run_docker(
+                [
+                    "exec",
+                    container_id,
+                    "python",
+                    "-c",
+                    signal_script,
+                    str(target),
+                ],
+                timeout=15.0,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"Unable to force-kill tracked worker child PID {target} "
+                    f"inside container {self.name!r} "
+                    f"(docker exec exit {result.returncode})."
+                )
+            wait_for_condition(
+                lambda: target not in self.child_pids(),
+                timeout=15.0,
+                interval=0.1,
+                description=(
+                    f"worker child PID {target} to disappear from container "
+                    f"{self.name!r}"
+                ),
+                diagnostics=lambda: {
+                    "container_running": self.is_running(),
+                    "child_pids": self.child_pids(),
+                },
+            )
+            if not self.is_running():
+                raise RuntimeError(
+                    f"Worker container {self.name!r} stopped after terminating "
+                    f"child PID {target}; the worker parent must remain running."
+                )
+            return
+
         if os.name == "posix":
             os.kill(target, signal.SIGKILL)
         else:

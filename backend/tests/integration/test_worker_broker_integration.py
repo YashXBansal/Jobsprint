@@ -1645,11 +1645,116 @@ def test_readiness_failure_does_not_start_worker_or_consume_queued_task(
     )
 
 
+def test_container_child_termination_uses_container_pid_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from . import conftest as integration_conftest
+
+    missing_id = WorkerHandle(
+        kind="container",
+        name="wp3c-container-without-id",
+    )
+    with pytest.raises(RuntimeError, match="container ID"):
+        missing_id.force_kill_child(2468)
+
+    stopped = WorkerHandle(
+        kind="container",
+        name="wp3c-stopped-container",
+        container_id="stopped-container-id",
+    )
+    monkeypatch.setattr(stopped, "_container_state", lambda: {"Running": False})
+    with pytest.raises(RuntimeError, match="not running"):
+        stopped.force_kill_child(2468)
+
+    worker = WorkerHandle(
+        kind="container",
+        name="wp3c-live-container",
+        container_id="live-container-id",
+    )
+    monkeypatch.setattr(worker, "_container_state", lambda: {"Running": True})
+    killed = False
+    executed: list[list[str]] = []
+    timeouts: list[float] = []
+
+    def fake_run_docker(
+        args: Any,
+        *,
+        timeout: float,
+    ) -> subprocess.CompletedProcess:
+        nonlocal killed
+        command = list(args)
+        executed.append(command)
+        timeouts.append(timeout)
+        assert command[:2] == ["exec", "live-container-id"]
+        assert command[2:4] == ["python", "-c"]
+        script = command[4]
+        compile(script, "<container-worker-process-probe>", "exec")
+        if "os.scandir('/proc')" in script:
+            stdout = "" if killed else "2468\n"
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+        if "os.kill(int(sys.argv[1]), signal.SIGKILL)" in script:
+            assert command[-1] == "2468"
+            killed = True
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError("Unexpected docker exec operation.")
+
+    monkeypatch.setattr(integration_conftest, "_run_docker", fake_run_docker)
+    with pytest.raises(RuntimeError, match="not a tracked child"):
+        worker.force_kill_child(9999)
+    assert not killed
+
+    worker.force_kill_child(2468)
+
+    assert killed
+    assert worker.is_running()
+    assert sum(
+        "os.kill(int(sys.argv[1]), signal.SIGKILL)" in args[4]
+        for args in executed
+    ) == 1
+    assert timeouts == [10.0, 10.0, 15.0, 10.0]
+
+
+def test_process_child_termination_keeps_host_signal_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from . import conftest as integration_conftest
+
+    target = 2468
+    worker = WorkerHandle(
+        kind="process",
+        name="wp3c-local-process",
+        process=SimpleNamespace(pid=1357),
+    )
+    monkeypatch.setattr(worker, "child_pids", lambda: [target])
+
+    if integration_conftest.os.name == "posix":
+        signals_sent: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            integration_conftest.os,
+            "kill",
+            lambda pid, sig: signals_sent.append((pid, sig)),
+        )
+        worker.force_kill_child(target)
+        assert signals_sent == [(target, integration_conftest.signal.SIGKILL)]
+    else:
+        commands: list[list[str]] = []
+
+        def fake_run(args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+            commands.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        monkeypatch.setattr(integration_conftest.subprocess, "run", fake_run)
+        worker.force_kill_child(target)
+        assert commands == [["taskkill", "/PID", str(target), "/F", "/T"]]
+
+
 __all__ = [
     "test_acknowledgement_loss_expires_and_reclaims_claim",
+    "test_container_child_termination_uses_container_pid_namespace",
     "test_duplicate_broker_delivery_has_one_run_and_no_duplicate_ingestion",
     "test_one_shot_dispatch_executes_once_in_real_worker_and_redacts",
     "test_publisher_redacts_task_repr_and_disables_result_storage",
+    "test_process_child_termination_keeps_host_signal_path",
     "test_readiness_failure_does_not_start_worker_or_consume_queued_task",
     "test_task_prerun_injects_fake_factory_before_runtime_construction",
     "test_reconciliation_defers_active_lease_then_fails_expired_run",
