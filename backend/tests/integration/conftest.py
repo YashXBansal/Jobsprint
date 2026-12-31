@@ -106,7 +106,7 @@ def _validate_database_url(raw_url: str, app_database_url: str) -> str:
         _fail(
             "JOBSPRINT_TEST_DATABASE_URL is required for broker integration tests. "
             "Provide a synchronous PostgreSQL URL targeting the exact database "
-            "'jobsprint_test' (pre-migrated through Alembic revision 0008). "
+            "'jobsprint_test' (pre-migrated through Alembic revision 0009). "
             "SQLite, application DB, and silent skipping are not permitted."
         )
     try:
@@ -248,7 +248,7 @@ def _alembic_script_directory() -> Any:
     if not location.is_dir():
         _fail(
             f"Alembic script directory not found at {location}; cannot verify "
-            "the required 0008 schema revision read-only."
+            "the required 0009 schema revision read-only."
         )
     try:
         return ScriptDirectory(str(location))
@@ -265,7 +265,7 @@ def _expected_schema_inventory() -> dict[str, dict[str, Any]]:
     The inventory is intentionally derived from the real model metadata rather
     than duplicated as handwritten names, so the preflight tracks the actual
     tables, columns, indexes, constraints, and foreign keys used by the
-    integration path and migration 0008.
+    integration path and migration 0009.
     """
     from sqlalchemy import CheckConstraint, UniqueConstraint
 

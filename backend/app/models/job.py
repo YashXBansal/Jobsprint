@@ -24,6 +24,12 @@ class JobSource(Base, UUIDMixin, TimestampMixin):
     dispatch_eligible_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    next_discovery_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, server_default=func.now()
+    )
+    schedule_failure_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -39,8 +45,18 @@ class JobSource(Base, UUIDMixin, TimestampMixin):
         UniqueConstraint("ats_provider", "api_region", "board_identifier", name="uq_job_source_provider_region_board"),
         CheckConstraint("board_identifier IS NOT NULL OR careers_url IS NOT NULL", name="ck_job_source_identifier_or_url"),
         CheckConstraint("failure_count >= 0", name="ck_job_sources_failure_count"),
+        CheckConstraint(
+            "schedule_failure_count >= 0",
+            name="ck_job_sources_schedule_failure_count",
+        ),
         Index("ix_job_sources_active", "is_active"),
         Index("ix_job_sources_active_dispatch_eligible", "is_active", "dispatch_eligible_at"),
+        Index(
+            "ix_job_sources_active_next_discovery",
+            "is_active",
+            "next_discovery_at",
+            "id",
+        ),
         Index("ix_job_sources_company_name", "company_name"),
         Index("ix_job_sources_ats_provider", "ats_provider"),
         Index(

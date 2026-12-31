@@ -16,7 +16,12 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.job import JobSource, SourceExecutionLease
+from app.models.job import (
+    DiscoveryRun,
+    JobSource,
+    SourceDispatchClaim,
+    SourceExecutionLease,
+)
 
 MAX_WORKER_ID_LEN = 128
 
@@ -211,6 +216,15 @@ class SourceExecutionLeaseService:
     # --- acquisition -----------------------------------------------------
 
     def acquire(self, source_id: uuid.UUID) -> AcquireLeaseOutcome:
+        return self._acquire(source_id, manual=False)
+
+    def acquire_manual(self, source_id: uuid.UUID) -> AcquireLeaseOutcome:
+        """Atomically admit a manual run without racing dispatch or execution."""
+        return self._acquire(source_id, manual=True)
+
+    def _acquire(
+        self, source_id: uuid.UUID, *, manual: bool
+    ) -> AcquireLeaseOutcome:
         session = self._session_factory()
         try:
             with session.begin():
@@ -235,6 +249,27 @@ class SourceExecutionLeaseService:
                 if not source.is_active:
                     return AcquireLeaseOutcome(status="source_inactive")
 
+                now_expr = _db_now_expr(session)
+                db_now = session.execute(select(now_expr)).scalar_one()
+                if manual:
+                    try:
+                        with session.begin_nested():
+                            claim = session.execute(
+                                select(SourceDispatchClaim)
+                                .where(SourceDispatchClaim.source_id == source_id)
+                                .with_for_update()
+                            ).scalar_one_or_none()
+                    except OperationalError as exc:
+                        if _is_timeout_error(exc):
+                            return AcquireLeaseOutcome(status="acquisition_timeout")
+                        return AcquireLeaseOutcome(status="acquisition_failed")
+                    if (
+                        claim is not None
+                        and claim.state == "active"
+                        and claim.authorization_expires_at > db_now
+                    ):
+                        return AcquireLeaseOutcome(status="already_leased")
+
                 try:
                     with session.begin_nested():
                         lease = session.execute(
@@ -247,9 +282,26 @@ class SourceExecutionLeaseService:
                         return AcquireLeaseOutcome(status="acquisition_timeout")
                     return AcquireLeaseOutcome(status="acquisition_failed")
 
+                if manual:
+                    try:
+                        with session.begin_nested():
+                            running_run = session.execute(
+                                select(DiscoveryRun.id)
+                                .where(
+                                    DiscoveryRun.source_id == source_id,
+                                    DiscoveryRun.status == "running",
+                                )
+                                .with_for_update()
+                            ).first()
+                    except OperationalError as exc:
+                        if _is_timeout_error(exc):
+                            return AcquireLeaseOutcome(status="acquisition_timeout")
+                        return AcquireLeaseOutcome(status="acquisition_failed")
+                    if running_run is not None:
+                        return AcquireLeaseOutcome(status="already_leased")
+
                 provider, region, board, company = _identity_from_source(source)
                 token = self._new_token()
-                now_expr = _db_now_expr(session)
                 expiry_expr = _db_now_plus_ttl_expr(session, self._lease_ttl_seconds)
 
                 if lease is None:

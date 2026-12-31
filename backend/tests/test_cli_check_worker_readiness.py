@@ -62,7 +62,7 @@ class Context:
 
 
 class Migration:
-    heads = ("0008",)
+    heads = ("0009",)
 
     @classmethod
     def configure(cls, connection: Any) -> Context:
@@ -70,7 +70,7 @@ class Migration:
 
 
 class Script:
-    def __init__(self, heads: tuple[str, ...] = ("0008",),
+    def __init__(self, heads: tuple[str, ...] = ("0009",),
                  revisions: dict[str, str] | None = None) -> None:
         self.heads = heads
         self.revisions = revisions or {
@@ -153,10 +153,11 @@ def test_argv_none_uses_sys_argv(monkeypatch: pytest.MonkeyPatch) -> None:
     assert engine.dispose_calls == 0
 
 
-def test_real_iterate_revisions_accepts_descendant() -> None:
+def test_real_iterate_revisions_requires_0009() -> None:
     script = Script(("0009",), {"0007": "0007", "0008": "0008", "0009": "0009"})
+    assert check_worker_readiness.REQUIRED_REVISION == "0009"
     assert check_worker_readiness.classify_revision(script, "0009") == "success"
-    assert check_worker_readiness.classify_revision(script, "0008") == "success"
+    assert check_worker_readiness.classify_revision(script, "0008") == "older"
 
 
 def test_real_iterate_revisions_classifies_older_and_unknown() -> None:
@@ -188,7 +189,11 @@ def test_timeout_bounds_retries_with_actual_check(monkeypatch: pytest.MonkeyPatc
         ("0009",),
         {"0007": "0007", "0008": "0008", "0009": "0009"},
     )
-    Migration.heads = ("0007",)
+
+    class OlderMigration:
+        @classmethod
+        def configure(cls, connection: Any) -> Context:
+            return Context(("0008",))
 
     settings = SimpleNamespace(
         DATABASE_URL="postgresql+psycopg2://user:pass@db/jobsprint",
@@ -211,7 +216,7 @@ def test_timeout_bounds_retries_with_actual_check(monkeypatch: pytest.MonkeyPatc
         settings=settings,
         engine_factory=engine_factory,
         script_cls=lambda directory: script,
-        migration_cls=Migration,
+        migration_cls=OlderMigration,
     )
 
     monkeypatch.setattr(check_worker_readiness, "_script_directory",
@@ -307,7 +312,7 @@ def test_transient_older_revision_retries_until_success(
         @classmethod
         def configure(cls, connection: Any) -> Context:
             cls.calls += 1
-            return Context(("0007",) if cls.calls == 1 else ("0008",))
+            return Context(("0008",) if cls.calls == 1 else ("0009",))
 
     settings = SimpleNamespace(
         DATABASE_URL="postgresql+psycopg2://user:pass@db/jobsprint",
@@ -341,7 +346,7 @@ def test_transient_older_revision_retries_until_success(
     )
 
     assert code == 0
-    assert out.strip() == "READINESS_OK revision=0008"
+    assert out.strip() == "READINESS_OK revision=0009"
     assert err == ""
     assert SequencedMigration.calls == 2
     assert len(engines) == 2
@@ -444,10 +449,10 @@ def test_disposal_failure_is_not_success(monkeypatch: pytest.MonkeyPatch) -> Non
     dependency = check_worker_readiness._Dependencies(
         settings=settings,
         engine_factory=lambda *args, **kwargs: engine,
-        script_cls=lambda directory: Script(("0008",), {"0008": "0008"}),
+        script_cls=lambda directory: Script(("0009",), {"0008": "0008", "0009": "0009"}),
         migration_cls=Migration,
     )
-    Migration.heads = ("0008",)
+    Migration.heads = ("0009",)
     code, _, err = run(monkeypatch, dependency, [])
     assert code == 1
     assert engine.dispose_calls == 1
@@ -491,11 +496,13 @@ def test_temporary_alembic_descendant_and_older(tmp_path: Path) -> None:
     _write_revision(versions / "0007_test.py", "0007", None)
     _write_revision(versions / "0008_test.py", "0008", "0007")
     _write_revision(versions / "0009_test.py", "0009", "0008")
+    _write_revision(versions / "0010_test.py", "0010", "0009")
     script = ScriptDirectory(str(tmp_path))
 
-    assert script.get_heads() == ["0009"]
+    assert script.get_heads() == ["0010"]
+    assert check_worker_readiness.classify_revision(script, "0010") == "success"
     assert check_worker_readiness.classify_revision(script, "0009") == "success"
-    assert check_worker_readiness.classify_revision(script, "0008") == "success"
+    assert check_worker_readiness.classify_revision(script, "0008") == "older"
     assert check_worker_readiness.classify_revision(script, "0007") == "older"
     assert check_worker_readiness.classify_revision(script, "ffff") == "unknown"
 
@@ -547,7 +554,7 @@ def test_statement_timeout_uses_bound_set_config(monkeypatch: pytest.MonkeyPatch
         def connect(self) -> CapturingConnection:
             return CapturingConnection()
 
-    script = Script(("0008",), {"0007": "0007", "0008": "0008"})
+    script = Script(("0009",), {"0007": "0007", "0008": "0008", "0009": "0009"})
     dependency, _ = make_deps(engine=CapturingEngine())
     monkeypatch.setattr(check_worker_readiness, "_script_directory",
                         lambda cls: script)
@@ -558,7 +565,7 @@ def test_statement_timeout_uses_bound_set_config(monkeypatch: pytest.MonkeyPatch
         monotonic=lambda: 1.0,
     )
     assert status == "success"
-    assert revision == "0008"
+    assert revision == "0009"
     assert captured
     set_config = captured[0][0]
     assert "set_config" in set_config

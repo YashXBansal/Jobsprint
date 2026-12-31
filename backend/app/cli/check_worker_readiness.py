@@ -26,12 +26,12 @@ EXIT_SUCCESS = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
-REQUIRED_REVISION = "0008"
+REQUIRED_REVISION = "0009"
 
 _INVALID_CONFIG = "ERROR: invalid worker readiness timeout or retry interval configuration."
 _CONNECTION = "ERROR: PostgreSQL connectivity check failed."
 _DIALECT = "ERROR: worker database dialect must be PostgreSQL."
-_OLDER = "ERROR: Alembic revision is older than revision 0008."
+_OLDER = "ERROR: Alembic revision is older than revision 0009."
 _MISSING = "ERROR: Alembic revision is missing or empty."
 _MULTIPLE = "ERROR: multiple or divergent Alembic current revisions are incompatible."
 _UNKNOWN = "ERROR: Alembic revision is unknown or incompatible."

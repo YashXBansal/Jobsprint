@@ -252,6 +252,38 @@ def test_register_new_source_creates_active_row(db_session):
     assert source.company_name == "Acme Corp"
     assert source.is_active is True
     assert source.failure_count == 0
+    assert source.next_discovery_at is not None
+    assert source.schedule_failure_count == 0
+
+
+def test_metadata_update_preserves_existing_recurring_deadline(db_session):
+    service = SourceRegistryService(db_session)
+    source, _ = service.register_source(_reg())
+    deadline = datetime(2030, 1, 2, tzinfo=timezone.utc)
+    source.next_discovery_at = deadline
+    db_session.commit()
+
+    updated, outcome = service.register_source(
+        _reg(company_name="Acme Updated")
+    )
+    db_session.commit()
+
+    assert outcome == "updated"
+    assert updated.next_discovery_at.replace(tzinfo=timezone.utc) == deadline
+
+
+def test_explicit_reactivation_makes_source_due_from_database_clock(db_session):
+    service = SourceRegistryService(db_session)
+    source, _ = service.register_source(_reg(is_active=False))
+    source.next_discovery_at = datetime(2030, 1, 2, tzinfo=timezone.utc)
+    db_session.commit()
+
+    service.set_active("greenhouse", "global", "acme", True)
+    db_session.commit()
+
+    assert source.is_active is True
+    assert source.next_discovery_at is not None
+    assert source.next_discovery_at.year < 2030
 
 
 def test_register_existing_identity_unchanged_when_metadata_identical(db_session):
@@ -621,7 +653,17 @@ def test_manifest_registration_activation_refreshes_dispatch_eligible_at(
     assert _as_utc(updated.dispatch_eligible_at) > old
 
 
-def test_active_source_repair_refreshes_dispatch_eligible_at(db_session):
+@pytest.mark.parametrize(
+    "schedule_deadline",
+    [
+        None,
+        datetime(2030, 1, 1, tzinfo=timezone.utc),
+        datetime(2020, 1, 1, tzinfo=timezone.utc),
+    ],
+)
+def test_active_source_repair_initializes_schedule_from_database_clock(
+    db_session, schedule_deadline
+):
     old = datetime(2020, 1, 1, tzinfo=timezone.utc)
     repaired = JobSource(
         ats_provider="greenhouse",
@@ -631,21 +673,25 @@ def test_active_source_repair_refreshes_dispatch_eligible_at(db_session):
         is_active=True,
         failure_count=2,
         dispatch_eligible_at=old,
+        next_discovery_at=schedule_deadline,
     )
     db_session.add(repaired)
     db_session.commit()
     service = SourceRegistryService(db_session)
 
+    before = datetime.now(timezone.utc) - timedelta(seconds=5)
     _, outcome = service.register_source(
         _reg(board_identifier="repair", company_name="Repaired Corp")
     )
     db_session.commit()
+    after = datetime.now(timezone.utc) + timedelta(seconds=5)
     db_session.expire_all()
     row = db_session.get(JobSource, repaired.id)
 
     assert outcome == "updated"
     assert row.company_name == "Repaired Corp"
     assert _as_utc(row.dispatch_eligible_at) > old
+    assert before <= _as_utc(row.next_discovery_at) <= after
     assert row.failure_count == 2
 
 

@@ -17,15 +17,16 @@ Boundaries honored here:
 - Fenced finalization calls validate_grant() as the first DB operation in the
   transaction, then uses the locked JobSource row returned by validation for
   both identity checks and source-health updates.
-- Run-only fallback updates only DiscoveryRun with
-  ``WHERE id = :run_id AND status = 'running'`` and never reads or writes
-  JobSource.
+- Schedule-aware fallback with a grant revalidates the exact live lease
+  generation and updates the run and retry schedule atomically. A stale grant
+  cannot mutate the run or source schedule. The no-grant fallback is restricted
+  to guarded DiscoveryRun terminalization and does not change JobSource.
 - Lock ordering: JobSource -> SourceExecutionLease wherever both are touched.
   Renewal touches only the lease row; release locks JobSource first and then
   conditionally updates the lease.
-- Read-only preview performs SELECT-only inspection of registered JobSource rows
-  without acquiring or inspecting leases, creating runs, fetching, updating
-  health, or otherwise writing.
+- Read-only preview performs SELECT-only inspection of registered JobSource,
+  dispatch-claim, lease, and running-run state. It does not acquire locks or
+  ownership, create runs, fetch, update health, or otherwise write.
 - Once a LeaseGrant is returned, the entire post-grant lifecycle is wrapped in
   a BaseException-safe cleanup boundary. The original exception is preserved
   and re-raised only after posting admission is closed, the heartbeat is
@@ -46,18 +47,20 @@ Boundaries honored here:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 import logging
 import threading
 import uuid
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.models.job import DiscoveryRun, JobSource
+from app.models.job import DiscoveryRun, JobSource, SourceExecutionLease
+from app.services.discovery_schedule_policy import DiscoverySchedulePolicy
 from app.services.connectors.base import (
+    ConnectorRateLimitError,
     ConnectorSourceConfig,
     RawJobPosting,
 )
@@ -114,6 +117,7 @@ _TERMINAL_PRECEDENCE = {
 }
 _CLEANUP_FALLBACK_UPDATE_FAILED = "RunOnlyFallbackFailed"
 _CLEANUP_FALLBACK_UPDATE_SKIPPED = "RunOnlyFallbackSkipped"
+_CLEANUP_FINALIZATION_OUTCOME_UNKNOWN = "FinalizationOutcomeUnknown"
 _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE = "HeartbeatThreadAlive"
 _CLEANUP_RELEASE_LEASE_LOST = "LeaseReleaseLost"
 _CLEANUP_RELEASE_FAILED = "LeaseReleaseFailed"
@@ -139,6 +143,9 @@ class DiscoverySourceNotFoundError(Exception):
 
 class SourceNotDiscoverableError(Exception):
     """Raised when a JobSource lacks required board discovery configuration."""
+
+
+_MAX_UTC_DATETIME = datetime.max.replace(tzinfo=timezone.utc)
 
 
 def _utc_now() -> datetime:
@@ -250,6 +257,7 @@ class _DiscoveryLifecycleState:
         # acknowledgement reaching the caller. Cleanup must keep the exact
         # execution lease for TTL expiry/reconciliation, never release it.
         self.dispatch_consume_outcome_unknown = False
+        self.finalization_outcome_unknown = False
         self.heartbeat: Optional[SourceLeaseHeartbeat] = None
         self.heartbeat_stop_join_attempted = False
         self.heartbeat_stop_join_alive: Optional[bool] = None
@@ -380,6 +388,7 @@ class BoardDiscoveryService:
         heartbeat_interval_seconds: Optional[float] = None,
         cleanup_margin_seconds: float = DEFAULT_HEARTBEAT_CLEANUP_MARGIN_SECONDS,
         dispatch_service: Optional[SourceDispatchService] = None,
+        schedule_policy: Optional[DiscoverySchedulePolicy] = None,
     ) -> None:
         if lease_service is None:
             raise ValueError("lease_service is required.")
@@ -417,6 +426,9 @@ class BoardDiscoveryService:
         self._ingestion = ingestion_service
         self._lease_service = lease_service
         self._dispatch_service = dispatch_service
+        self._schedule_policy = (
+            schedule_policy or DiscoverySchedulePolicy.from_settings()
+        )
         self._clock = clock
         self._heartbeat_interval_seconds = interval
         self._cleanup_margin_seconds = margin
@@ -428,6 +440,80 @@ class BoardDiscoveryService:
         self._heartbeat_lock = threading.Lock()
         self._live_heartbeats: set[SourceLeaseHeartbeat] = set()
         self._last_cleanup_disposition: Optional[DiscoveryCleanupDisposition] = None
+
+    @staticmethod
+    def _database_now(session: Session) -> datetime:
+        now_expr = (
+            func.clock_timestamp()
+            if session.bind.dialect.name == "postgresql"
+            else func.current_timestamp()
+        )
+        return session.execute(select(now_expr)).scalar_one()
+
+    def _lock_and_validate_lease(
+        self, session: Session, grant: LeaseGrant
+    ) -> datetime:
+        lease = session.execute(
+            select(SourceExecutionLease)
+            .where(SourceExecutionLease.source_id == grant.source_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        db_now = self._database_now(session)
+        if lease is None or not (
+            lease.worker_id == grant.worker_id
+            and lease.lease_token == grant.lease_token
+            and lease.fencing_version == grant.fencing_version
+            and lease.lease_expires_at is not None
+            and lease.lease_expires_at > db_now
+        ):
+            raise SourceLeaseLostError()
+        return db_now
+
+    def _apply_schedule(
+        self,
+        source: JobSource,
+        db_now: datetime,
+        *,
+        succeeded: bool,
+        retry_after_seconds: Optional[float] = None,
+        retry_after_at: Optional[datetime] = None,
+    ) -> None:
+        db_now = (
+            db_now.replace(tzinfo=timezone.utc)
+            if db_now.tzinfo is None
+            else db_now.astimezone(timezone.utc)
+        )
+        if succeeded:
+            source.schedule_failure_count = 0
+            delay_seconds = self._schedule_policy.success_interval(
+                source.ats_provider
+            )
+        else:
+            outcome = self._schedule_policy.failure_outcome(
+                int(source.schedule_failure_count or 0),
+                retry_after_seconds=(
+                    None if retry_after_at is not None else retry_after_seconds
+                ),
+            )
+            source.schedule_failure_count = outcome.failure_count
+            delay_seconds = outcome.delay_seconds
+        try:
+            next_discovery_at = db_now + timedelta(seconds=delay_seconds)
+        except OverflowError:
+            next_discovery_at = _MAX_UTC_DATETIME
+        if retry_after_at is not None:
+            if (
+                not isinstance(retry_after_at, datetime)
+                or retry_after_at.tzinfo is None
+                or retry_after_at.utcoffset() is None
+            ):
+                raise ValueError("Retry-After deadline must be timezone-aware.")
+            next_discovery_at = max(
+                next_discovery_at,
+                retry_after_at.astimezone(timezone.utc),
+            )
+        source.next_discovery_at = next_discovery_at
 
     # -- public entry points -----------------------------------------------
 
@@ -849,7 +935,12 @@ class BoardDiscoveryService:
         try:
             try:
                 acquisition_attempted = True
-                outcome = self._lease_service.acquire(snapshot.source_id)
+                if dispatch_context is None:
+                    outcome = self._lease_service.acquire_manual(
+                        snapshot.source_id
+                    )
+                else:
+                    outcome = self._lease_service.acquire(snapshot.source_id)
             except Exception:
                 return self._make_result(
                     snapshot,
@@ -1007,6 +1098,7 @@ class BoardDiscoveryService:
                     failed=0,
                     unattempted_count=0,
                     connector_succeeded=False,
+                    lifecycle=lifecycle,
                 )
                 return self._apply_release(
                     grant, False, result, lifecycle=lifecycle
@@ -1071,6 +1163,7 @@ class BoardDiscoveryService:
                     cleanup_error=(
                         _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE if alive else None
                     ),
+                    lifecycle=lifecycle,
                 )
                 return self._apply_release(
                     grant, alive, result, lifecycle=lifecycle
@@ -1121,6 +1214,7 @@ class BoardDiscoveryService:
                             _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE
                             if heartbeat_alive else None
                         ),
+                        lifecycle=lifecycle,
                     )
                 except Exception:
                     result = self._make_result(
@@ -1175,6 +1269,16 @@ class BoardDiscoveryService:
             lifecycle.fetched_count = 0
             lifecycle.unattempted_count = 0
             lifecycle.counts_complete = True
+            retry_after_seconds = (
+                exc.retry_after
+                if isinstance(exc, ConnectorRateLimitError)
+                else None
+            )
+            retry_after_at = (
+                exc.retry_after_at
+                if isinstance(exc, ConnectorRateLimitError)
+                else None
+            )
             alive = self._stop_and_join_heartbeat(lifecycle, heartbeat)
             reason = heartbeat.terminal_reason
             if reason is not None or alive:
@@ -1197,6 +1301,9 @@ class BoardDiscoveryService:
                     connector_succeeded=False,
                     cleanup_failed=alive,
                     cleanup_error=cleanup_error,
+                    retry_after_seconds=retry_after_seconds,
+                    retry_after_at=retry_after_at,
+                    lifecycle=lifecycle,
                 )
             else:
                 result = self._finalize_fenced(
@@ -1213,6 +1320,9 @@ class BoardDiscoveryService:
                     connector_succeeded=False,
                     fetch_completed_at=None,
                     unattempted_count=0,
+                    retry_after_seconds=retry_after_seconds,
+                    retry_after_at=retry_after_at,
+                    lifecycle=lifecycle,
                 )
             return result, alive
 
@@ -1244,6 +1354,7 @@ class BoardDiscoveryService:
                     connector_succeeded=False,
                     cleanup_failed=alive,
                     cleanup_error=cleanup_error,
+                    lifecycle=lifecycle,
                 )
             else:
                 result = self._finalize_fenced(
@@ -1260,6 +1371,7 @@ class BoardDiscoveryService:
                     connector_succeeded=False,
                     fetch_completed_at=None,
                     unattempted_count=0,
+                    lifecycle=lifecycle,
                 )
             return result, alive
 
@@ -1399,6 +1511,7 @@ class BoardDiscoveryService:
                 connector_succeeded=True,
                 cleanup_failed=alive,
                 cleanup_error=cleanup_error,
+                lifecycle=lifecycle,
             )
             return result, alive
 
@@ -1416,6 +1529,7 @@ class BoardDiscoveryService:
             connector_succeeded=True,
             fetch_completed_at=fetch_completed_at,
             unattempted_count=0,
+            lifecycle=lifecycle,
         )
         return result, alive
 
@@ -1436,6 +1550,14 @@ class BoardDiscoveryService:
                 cleanup_error=_merge_cleanup_error(
                     result.cleanup_error,
                     _CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE,
+                ),
+            )
+        if lifecycle is not None and lifecycle.finalization_outcome_unknown:
+            return replace(
+                result,
+                cleanup_error=_merge_cleanup_error(
+                    result.cleanup_error,
+                    _CLEANUP_FINALIZATION_OUTCOME_UNKNOWN,
                 ),
             )
         if lifecycle is not None and lifecycle.release_attempted:
@@ -1573,6 +1695,7 @@ class BoardDiscoveryService:
         return self._finalize_run_only(
             snapshot=snapshot,
             run_id=run_id,
+            grant=lifecycle.grant,
             finished_at=self._clock(),
             fetched=lifecycle.fetched_count,
             inserted=lifecycle.inserted_count,
@@ -1581,6 +1704,7 @@ class BoardDiscoveryService:
             failed=lifecycle.failed_count,
             error_message=_CLEANUP_INTERRUPTED,
             execution_metadata=metadata,
+            lifecycle=lifecycle,
         )
 
     def _cleanup_after_base_exception(
@@ -1647,13 +1771,17 @@ class BoardDiscoveryService:
             # dispatch-specific unknown disposition, never only a generic run
             # creation unknown token.
             issues.append(DISPATCH_CONSUME_OUTCOME_UNKNOWN)
+        if lifecycle.finalization_outcome_unknown:
+            issues.append(_CLEANUP_FINALIZATION_OUTCOME_UNKNOWN)
 
         if heartbeat_alive:
             issues.append(_CLEANUP_RELEASE_SKIPPED_HEARTBEAT_ALIVE)
-        elif lifecycle.dispatch_consume_outcome_unknown:
-            # The dispatch consume transaction may have committed. Keep the
-            # exact grant for TTL expiry / reconciliation; do not release it
-            # merely because the commit acknowledgement was missing.
+        elif (
+            lifecycle.dispatch_consume_outcome_unknown
+            or lifecycle.finalization_outcome_unknown
+        ):
+            # A commit may have succeeded without its acknowledgement reaching
+            # this process. Keep the exact grant for reconciliation/expiry.
             pass
         elif lifecycle.release_attempted:
             if lifecycle.release_cleanup_error is not None:
@@ -2022,6 +2150,7 @@ class BoardDiscoveryService:
         *,
         snapshot: _SourceSnapshot,
         run_id: uuid.UUID,
+        grant: Optional[LeaseGrant] = None,
         finished_at: datetime,
         fetched: int,
         inserted: int,
@@ -2030,8 +2159,11 @@ class BoardDiscoveryService:
         failed: int,
         error_message: str,
         execution_metadata: dict[str, object],
+        lifecycle: Optional[_DiscoveryLifecycleState] = None,
+        retry_after_seconds: Optional[float] = None,
+        retry_after_at: Optional[datetime] = None,
     ) -> tuple[bool, Optional[str]]:
-        """Update only the current run row, guarded by id + running status."""
+        """Finalize a run, scheduling it only under an exact live lease."""
         stmt = (
             update(DiscoveryRun)
             .where(
@@ -2051,14 +2183,64 @@ class BoardDiscoveryService:
             )
         )
         session: Optional[Session] = None
+        commit_started = False
         try:
             session = self._session_factory()
-            with session.begin():
+            session.begin()
+            source = None
+            db_now = None
+            if grant is not None:
+                source = self._lease_service.validate_grant(session, grant)
+                db_now = self._lock_and_validate_lease(session, grant)
+                run = session.execute(
+                    select(DiscoveryRun)
+                    .where(
+                        DiscoveryRun.id == run_id,
+                        DiscoveryRun.status == "running",
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if run is None:
+                    session.rollback()
+                    return False, _CLEANUP_FALLBACK_UPDATE_SKIPPED
+                run.status = "failed"
+                run.finished_at = finished_at
+                run.fetched_count = fetched
+                run.inserted_count = inserted
+                run.updated_count = updated
+                run.skipped_count = skipped
+                run.failed_count = failed
+                run.error_message = error_message
+                run.execution_metadata = execution_metadata
+                self._apply_schedule(
+                    source,
+                    db_now,
+                    succeeded=False,
+                    retry_after_seconds=retry_after_seconds,
+                    retry_after_at=retry_after_at,
+                )
+            else:
                 result = session.execute(stmt)
                 if result.rowcount != 1:
+                    session.rollback()
                     return False, _CLEANUP_FALLBACK_UPDATE_SKIPPED
+            commit_started = True
+            session.commit()
             return True, None
+        except SourceLeaseLostError:
+            if session is not None and session.in_transaction():
+                session.rollback()
+            return False, _CLEANUP_FALLBACK_UPDATE_SKIPPED
+        except SourceLeaseValidationError:
+            if session is not None and session.in_transaction():
+                session.rollback()
+            return False, _CLEANUP_FALLBACK_UPDATE_SKIPPED
         except SQLAlchemyError:
+            if commit_started:
+                if lifecycle is not None:
+                    lifecycle.finalization_outcome_unknown = True
+                return False, _CLEANUP_FINALIZATION_OUTCOME_UNKNOWN
             if session is not None and session.in_transaction():
                 session.rollback()
             logger.warning(
@@ -2066,12 +2248,22 @@ class BoardDiscoveryService:
             )
             return False, _CLEANUP_FALLBACK_UPDATE_FAILED
         except Exception:
+            if commit_started:
+                if lifecycle is not None:
+                    lifecycle.finalization_outcome_unknown = True
+                return False, _CLEANUP_FINALIZATION_OUTCOME_UNKNOWN
             if session is not None and session.in_transaction():
                 session.rollback()
             logger.warning(
                 "Run-only fallback failed for run %s", run_id, exc_info=True
             )
             return False, _CLEANUP_FALLBACK_UPDATE_FAILED
+        except BaseException:
+            if commit_started and lifecycle is not None:
+                lifecycle.finalization_outcome_unknown = True
+            elif session is not None and session.in_transaction():
+                session.rollback()
+            raise
         finally:
             if session is not None:
                 session.close()
@@ -2095,6 +2287,9 @@ class BoardDiscoveryService:
         cleanup_failed: bool = False,
         cleanup_error: Optional[str] = None,
         finalization_failed: bool = False,
+        retry_after_seconds: Optional[float] = None,
+        retry_after_at: Optional[datetime] = None,
+        lifecycle: Optional[_DiscoveryLifecycleState] = None,
     ) -> DiscoverySourceResult:
         if finished_at is None:
             finished_at = self._clock()
@@ -2111,6 +2306,7 @@ class BoardDiscoveryService:
         _ok, fallback_cleanup_error = self._finalize_run_only(
             snapshot=snapshot,
             run_id=run_id,
+            grant=grant,
             finished_at=finished_at,
             fetched=fetched,
             inserted=inserted,
@@ -2119,6 +2315,9 @@ class BoardDiscoveryService:
             failed=failed,
             error_message=error_message,
             execution_metadata=metadata,
+            lifecycle=lifecycle,
+            retry_after_seconds=retry_after_seconds,
+            retry_after_at=retry_after_at,
         )
         return self._make_result(
             snapshot,
@@ -2150,6 +2349,9 @@ class BoardDiscoveryService:
         error_class: Optional[str],
         connector_succeeded: bool,
         fetch_completed_at: Optional[datetime],
+        schedule_db_now: datetime,
+        retry_after_seconds: Optional[float],
+        retry_after_at: Optional[datetime],
         safe_metadata: dict[str, object],
     ) -> Optional[DiscoverySourceResult]:
         """Apply finalization DB changes inside an open transaction.
@@ -2160,7 +2362,12 @@ class BoardDiscoveryService:
         cases; returns None to signal normal completion. Raises if the run row
         is missing or on any DB error.
         """
-        run = session.get(DiscoveryRun, run_id)
+        run = session.execute(
+            select(DiscoveryRun)
+            .where(DiscoveryRun.id == run_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if run is None:
             raise RuntimeError("DiscoveryRun row missing during finalization")
 
@@ -2182,6 +2389,13 @@ class BoardDiscoveryService:
             run.failed_count = failed
             run.error_message = reason.value
             run.execution_metadata = safe_metadata
+            self._apply_schedule(
+                source,
+                schedule_db_now,
+                succeeded=False,
+                retry_after_seconds=retry_after_seconds,
+                retry_after_at=retry_after_at,
+            )
             return self._make_result(
                 snapshot,
                 run_id=run_id,
@@ -2212,6 +2426,13 @@ class BoardDiscoveryService:
             run.failed_count = failed
             run.error_message = reason.value
             run.execution_metadata = safe_metadata
+            self._apply_schedule(
+                source,
+                schedule_db_now,
+                succeeded=False,
+                retry_after_seconds=retry_after_seconds,
+                retry_after_at=retry_after_at,
+            )
             return self._make_result(
                 snapshot,
                 run_id=run_id,
@@ -2234,6 +2455,13 @@ class BoardDiscoveryService:
         run.failed_count = failed
         run.error_message = error_class
         run.execution_metadata = safe_metadata
+        self._apply_schedule(
+            source,
+            schedule_db_now,
+            succeeded=status in ("completed", "partial"),
+            retry_after_seconds=retry_after_seconds,
+            retry_after_at=retry_after_at,
+        )
 
         source.last_checked_at = finished_at
         if connector_succeeded and fetch_completed_at is not None:
@@ -2259,6 +2487,9 @@ class BoardDiscoveryService:
         connector_succeeded: bool,
         fetch_completed_at: Optional[datetime],
         unattempted_count: int,
+        retry_after_seconds: Optional[float] = None,
+        retry_after_at: Optional[datetime] = None,
+        lifecycle: Optional[_DiscoveryLifecycleState] = None,
     ) -> DiscoverySourceResult:
         finished_at = self._clock()
         safe_metadata = self._build_metadata(
@@ -2271,30 +2502,38 @@ class BoardDiscoveryService:
 
         session: Optional[Session] = None
         finalization_ok = False
+        commit_started = False
+        finalization_outcome_unknown = False
         early_result: Optional[DiscoverySourceResult] = None
         validation_reason: Optional[TerminalFailureReason] = None
         try:
             session = self._session_factory()
-            with session.begin():
-                # Must be the first DB operation in this transaction.
-                source = self._lease_service.validate_grant(session, grant)
-                early_result = self._apply_finalization(
-                    session,
-                    source,
-                    snapshot=snapshot,
-                    run_id=run_id,
-                    finished_at=finished_at,
-                    status=status,
-                    fetched=fetched,
-                    inserted=inserted,
-                    updated=updated,
-                    skipped=skipped,
-                    failed=failed,
-                    error_class=error_class,
-                    connector_succeeded=connector_succeeded,
-                    fetch_completed_at=fetch_completed_at,
-                    safe_metadata=safe_metadata,
-                )
+            session.begin()
+            # Must be the first DB operation in this transaction.
+            source = self._lease_service.validate_grant(session, grant)
+            schedule_db_now = self._lock_and_validate_lease(session, grant)
+            early_result = self._apply_finalization(
+                session,
+                source,
+                snapshot=snapshot,
+                run_id=run_id,
+                finished_at=finished_at,
+                status=status,
+                fetched=fetched,
+                inserted=inserted,
+                updated=updated,
+                skipped=skipped,
+                failed=failed,
+                error_class=error_class,
+                connector_succeeded=connector_succeeded,
+                fetch_completed_at=fetch_completed_at,
+                schedule_db_now=schedule_db_now,
+                retry_after_seconds=retry_after_seconds,
+                retry_after_at=retry_after_at,
+                safe_metadata=safe_metadata,
+            )
+            commit_started = True
+            session.commit()
             finalization_ok = True
         except SourceLeaseLostError:
             if session is not None and session.in_transaction():
@@ -2307,14 +2546,40 @@ class BoardDiscoveryService:
         except SQLAlchemyError:
             if session is not None and session.in_transaction():
                 session.rollback()
+            finalization_outcome_unknown = commit_started
             finalization_ok = False
         except Exception:
             if session is not None and session.in_transaction():
                 session.rollback()
+            finalization_outcome_unknown = commit_started
             finalization_ok = False
+        except BaseException:
+            if commit_started:
+                finalization_outcome_unknown = True
+                if lifecycle is not None:
+                    lifecycle.finalization_outcome_unknown = True
+            elif session is not None and session.in_transaction():
+                session.rollback()
+            raise
         finally:
             if session is not None:
                 session.close()
+
+        if finalization_outcome_unknown:
+            if lifecycle is not None:
+                lifecycle.finalization_outcome_unknown = True
+            return self._make_result(
+                snapshot,
+                run_id=run_id,
+                status="failed",
+                fetched=fetched,
+                inserted=inserted,
+                updated=updated,
+                skipped=skipped,
+                failed=failed,
+                error=_CLEANUP_FINALIZATION_OUTCOME_UNKNOWN,
+                cleanup_error=_CLEANUP_FINALIZATION_OUTCOME_UNKNOWN,
+            )
 
         if validation_reason is not None:
             return self._finalize_terminal_fallback(
@@ -2331,6 +2596,9 @@ class BoardDiscoveryService:
                 unattempted_count=unattempted_count,
                 connector_succeeded=connector_succeeded,
                 finished_at=finished_at,
+                retry_after_seconds=retry_after_seconds,
+                retry_after_at=retry_after_at,
+                lifecycle=lifecycle,
             )
 
         if not finalization_ok:
@@ -2349,6 +2617,9 @@ class BoardDiscoveryService:
                 connector_succeeded=connector_succeeded,
                 finished_at=finished_at,
                 finalization_failed=True,
+                retry_after_seconds=retry_after_seconds,
+                retry_after_at=retry_after_at,
+                lifecycle=lifecycle,
             )
 
         if early_result is not None:

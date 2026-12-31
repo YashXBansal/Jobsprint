@@ -42,6 +42,7 @@ from app.services.board_discovery_service import (
 from app.services.connectors.base import (
     BaseConnector,
     ConnectorError,
+    ConnectorRateLimitError,
     ConnectorSourceConfig,
     ConnectorValidationError,
     RawJobPosting,
@@ -56,6 +57,7 @@ from app.services.job_ingestion_service import (
     SourceConfigurationChangedError,
 )
 from app.services.job_normalizer import JobNormalizer
+from app.services.discovery_schedule_policy import DiscoverySchedulePolicy
 from app.services.source_dispatch_service import (
     DISPATCH_CONSUME_OUTCOME_UNKNOWN,
     SourceDispatchService,
@@ -219,6 +221,7 @@ def _service(
     clock=None,
     recorded_configs: Optional[list] = None,
     dispatch_service=None,
+    schedule_policy=None,
 ) -> BoardDiscoveryService:
     def connector_factory(provider: str, api_region: str) -> BaseConnector:
         if recorded_configs is not None:
@@ -245,6 +248,7 @@ def _service(
         clock=clock or _FixedClock(datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)),
         heartbeat_interval_seconds=100.0,  # SQLite tests do not run renewal threads.
         dispatch_service=dispatch_service,
+        schedule_policy=schedule_policy,
     )
 
 
@@ -266,6 +270,74 @@ def test_active_board_sources_selected(db_session, session_factory):
     assert summary.sources_failed == 0
     assert summary.results[0].board_identifier == "active"
     assert summary.results[0].status == "completed"
+
+
+def test_http_date_retry_deadline_survives_application_database_clock_offset(
+    db_session, session_factory, monkeypatch
+):
+    source = _seed_source(db_session, board_identifier="http-date-offset")
+    db_session.commit()
+    retry_after_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    connector = _FakeConnector(
+        error=ConnectorRateLimitError(
+            "Provider rate limit requires deferring this connector attempt.",
+            retry_after=1.0,
+            retry_after_at=retry_after_at,
+        )
+    )
+    service = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": connector},
+        clock=lambda: datetime(2040, 1, 1, tzinfo=timezone.utc),
+    )
+    validate_lease = service._lock_and_validate_lease
+
+    def database_clock_offset(session, grant):
+        validate_lease(session, grant)
+        return datetime(2025, 1, 1)
+
+    monkeypatch.setattr(service, "_lock_and_validate_lease", database_clock_offset)
+
+    result = service.discover_source(source.id)
+
+    assert result.status == "failed"
+    db_session.expire_all()
+    persisted = db_session.get(JobSource, source.id)
+    assert _as_utc(persisted.next_discovery_at) >= retry_after_at
+
+
+def test_absolute_retry_after_date_does_not_add_app_relative_delay(
+    db_session, session_factory
+):
+    source = _seed_source(db_session, board_identifier="absolute-retry-deadline")
+    policy = DiscoverySchedulePolicy(
+        success_interval_seconds=100,
+        provider_success_intervals={},
+        minimum_interval_seconds=1,
+        maximum_interval_seconds=1_000,
+        retry_base_seconds=10,
+        retry_max_seconds=100,
+    )
+    service = _service(
+        session_factory,
+        connectors_by_provider={"greenhouse": _FakeConnector(postings=[])},
+        schedule_policy=policy,
+    )
+    db_now = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    retry_after_at = db_now + timedelta(seconds=60)
+
+    service._apply_schedule(
+        source,
+        db_now,
+        succeeded=False,
+        # This large relative value came from an app clock behind the
+        # authoritative DB clock. The absolute provider date is sufficient.
+        retry_after_seconds=10_000,
+        retry_after_at=retry_after_at,
+    )
+
+    assert source.schedule_failure_count == 1
+    assert source.next_discovery_at == retry_after_at
 
 
 def test_inactive_sources_excluded(db_session, session_factory):
@@ -911,26 +983,26 @@ def test_last_checked_at_equals_attempt_completion_time(db_session, session_fact
 
 
 def test_finalization_failure_returns_failed_and_does_not_count_success(db_session, session_factory):
-    """Allow run creation to use a normal session. Then, during actual
-    finalization, inject a DB failure from session.get(DiscoveryRun, run_id)
-    without overriding _finalize itself. Let _finalize's exception handler
-    process the failure."""
+    """Inject one run-row lookup failure, then let the fenced fallback succeed."""
     source = _seed_source(db_session, board_identifier="acme")
     db_session.commit()
 
     finalization_lookup_attempts = {"count": 0}
 
     class _FailingFinalizeSession:
-        """Wraps a real Session; raises during DiscoveryRun lookup."""
+        """Wraps a real Session; raises during the first DiscoveryRun query."""
 
         def __init__(self, inner):
             self._inner = inner
 
-        def get(self, entity, ident, *args, **kwargs):
-            if entity is DiscoveryRun:
+        def execute(self, statement, *args, **kwargs):
+            if (
+                "discovery_runs" in str(statement).lower()
+                and finalization_lookup_attempts["count"] == 0
+            ):
                 finalization_lookup_attempts["count"] += 1
                 raise RuntimeError("Simulated DB failure on DiscoveryRun lookup")
-            return self._inner.get(entity, ident, *args, **kwargs)
+            return self._inner.execute(statement, *args, **kwargs)
 
         def __getattr__(self, name):
             return getattr(self._inner, name)
@@ -947,7 +1019,7 @@ def test_finalization_failure_returns_failed_and_does_not_count_success(db_sessi
             if self._calls == 1:
                 # Run-creation session: real session, no failure injection.
                 return inner
-            # Finalization session: wrap so session.get(DiscoveryRun, ...) raises.
+            # Finalization session: fail its first DiscoveryRun lookup.
             return _FailingFinalizeSession(inner)
 
     failing_factory = _FinalizationFailingSessionFactory()

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import threading
 import time
+import uuid
 
 import pytest
 from sqlalchemy import select, text, update
@@ -183,6 +184,15 @@ def test_pg_stale_finalization_cannot_update_source_health(
     pg_test_session_factory,
 ):
     source = _seed_source(pg_test_session_factory)
+    scheduled_deadline = datetime.now(timezone.utc) + timedelta(days=7)
+    session = pg_test_session_factory()
+    try:
+        with session.begin():
+            row = session.get(JobSource, source.id)
+            row.next_discovery_at = scheduled_deadline
+            row.schedule_failure_count = 3
+    finally:
+        session.close()
     owner_a = _pg_service(pg_test_session_factory, worker_id="pg-owner-a")
     owner_b = _pg_service(pg_test_session_factory, worker_id="pg-owner-b")
 
@@ -200,6 +210,7 @@ def test_pg_stale_finalization_cannot_update_source_health(
     owner_b.acquire = lambda _source_id: AcquireLeaseOutcome(
         status="acquired", grant=stale_grant
     )
+    owner_b.acquire_manual = owner_b.acquire
     ingestion = JobIngestionService(
         session_factory=pg_test_session_factory,
         connector_factory=lambda p, r: _EmptyConnector(),
@@ -219,18 +230,21 @@ def test_pg_stale_finalization_cannot_update_source_health(
         result = summary.results[0]
         assert result.status == "failed"
         assert result.error == "LeaseLost"
-        assert result.cleanup_error == "LeaseReleaseLost"
+        assert result.cleanup_error == "RunOnlyFallbackSkipped; LeaseReleaseLost"
 
         session = pg_test_session_factory()
         try:
             run = session.execute(select(DiscoveryRun)).scalar_one()
-            assert run.status == "failed"
-            assert run.error_message == "LeaseLost"
-            assert run.execution_metadata["terminal_failure"] == "LeaseLost"
+            assert run.status == "running"
+            assert run.finished_at is None
+            assert run.error_message is None
+            assert run.execution_metadata["fencing_version"] == stale_grant.fencing_version
             refreshed = session.get(JobSource, source.id)
             assert refreshed.last_checked_at is None
             assert refreshed.last_success_at is None
             assert refreshed.failure_count == 0
+            assert refreshed.next_discovery_at == scheduled_deadline
+            assert refreshed.schedule_failure_count == 3
             lease = session.get(SourceExecutionLease, source.id)
             assert lease.worker_id == "pg-owner-b"
             assert lease.fencing_version == active_grant.fencing_version
@@ -245,6 +259,85 @@ def test_pg_stale_finalization_cannot_update_source_health(
         assert lease.worker_id is None  # owner_b released only its own grant
     finally:
         session.close()
+
+
+@pytest.mark.pg
+@pytest.mark.parametrize("lease_state", ["active", "expired", "released"])
+def test_pg_reconciliation_defers_run_missing_fencing_metadata(
+    pg_test_session_factory,
+    lease_state,
+):
+    source = _seed_source(pg_test_session_factory, board=f"legacy-{lease_state}")
+    lease_service = _pg_service(
+        pg_test_session_factory,
+        worker_id=f"legacy-{lease_state}-worker",
+    )
+    acquired = lease_service.acquire(source.id)
+    assert acquired.status == "acquired"
+    grant = acquired.grant
+    assert grant is not None
+    if lease_state == "expired":
+        _expire_lease(pg_test_session_factory, source.id)
+    elif lease_state == "released":
+        assert lease_service.release(grant).status == "released"
+
+    deadline = datetime.now(timezone.utc) + timedelta(days=10)
+    session = pg_test_session_factory()
+    try:
+        with session.begin():
+            row = session.get(JobSource, source.id)
+            assert row is not None
+            row.next_discovery_at = deadline
+            row.schedule_failure_count = 5
+            run = DiscoveryRun(
+                batch_id=uuid.uuid4(),
+                source_id=source.id,
+                status="running",
+                started_at=datetime.now(timezone.utc) - timedelta(days=2),
+                execution_metadata={"legacy": True},
+            )
+            session.add(run)
+            session.flush()
+            run_id = run.id
+    finally:
+        session.close()
+
+    from app.services.discovery_run_reconciliation_service import (
+        DiscoveryRunReconciliationService,
+    )
+
+    summary = DiscoveryRunReconciliationService(
+        pg_test_session_factory
+    ).reconcile_stale_runs(
+        stale_before=datetime.now(timezone.utc) - timedelta(hours=1),
+        source_id=source.id,
+    )
+
+    assert summary.reconciled_count == 0
+    assert summary.deferred_count == 1
+    assert summary.items[0].reason == "run_fencing_version_missing"
+    session = pg_test_session_factory()
+    try:
+        run = session.get(DiscoveryRun, run_id)
+        row = session.get(JobSource, source.id)
+        assert run.status == "running"
+        assert row.next_discovery_at == deadline
+        assert row.schedule_failure_count == 5
+        lease = session.get(SourceExecutionLease, source.id)
+        assert lease is not None
+        if lease_state == "active":
+            assert lease.worker_id == grant.worker_id
+            assert lease.fencing_version == grant.fencing_version
+        elif lease_state == "expired":
+            assert lease.worker_id == grant.worker_id
+            assert lease.fencing_version == grant.fencing_version
+        else:
+            assert lease.worker_id is None
+            assert lease.fencing_version == grant.fencing_version
+    finally:
+        session.close()
+    if lease_state != "released":
+        lease_service.release(grant)
 
 
 @pytest.mark.pg

@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,6 +40,16 @@ class Settings(BaseSettings):
     DISCOVERY_DISPATCH_MAX_LIMIT: int = 10
     DISCOVERY_DISPATCH_STATEMENT_TIMEOUT_MS: int = 5000
     DISCOVERY_DISPATCH_LOCK_TIMEOUT_MS: int = 5000
+
+    # Phase 2.5.8 recurring discovery schedule. Production deployments must
+    # explicitly configure the interval and retry values; local development
+    # uses bounded fallback values in DiscoverySchedulePolicy.
+    DISCOVERY_SUCCESS_POLL_INTERVAL_SECONDS: Optional[int] = None
+    DISCOVERY_PROVIDER_SUCCESS_POLL_INTERVAL_SECONDS: dict[str, int] = {}
+    DISCOVERY_MIN_POLL_INTERVAL_SECONDS: Optional[int] = None
+    DISCOVERY_MAX_POLL_INTERVAL_SECONDS: Optional[int] = None
+    DISCOVERY_RETRY_BASE_SECONDS: Optional[int] = None
+    DISCOVERY_RETRY_MAX_SECONDS: Optional[int] = None
 
     # Phase 2.5.7.3 worker startup readiness gate
     WORKER_READINESS_TIMEOUT_SECONDS: float = 60.0

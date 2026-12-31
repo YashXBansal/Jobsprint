@@ -290,8 +290,10 @@ class SourceRegistryService:
             return func.clock_timestamp()
         return func.now()
 
-    def _refresh_dispatch_eligible_at(self, source: JobSource) -> None:
-        """Set eligibility timestamp from the database clock.
+    def _refresh_dispatch_eligible_at(
+        self, source: JobSource, *, initialize_schedule: bool = False
+    ) -> None:
+        """Set activation timestamps from the database clock.
 
         Writes the timestamp with an explicit SQL update so the value is
         produced by the database clock (never an application-clock Python
@@ -301,13 +303,32 @@ class SourceRegistryService:
         transaction/savepoint and remain rollback-safe.
         """
         self._session.flush()
+        values = {"dispatch_eligible_at": self._db_now_expression()}
+        refresh_fields = ["dispatch_eligible_at"]
+        if initialize_schedule:
+            values["next_discovery_at"] = self._db_now_expression()
+            refresh_fields.append("next_discovery_at")
         self._session.execute(
             update(JobSource)
             .where(JobSource.id == source.id)
-            .values(dispatch_eligible_at=self._db_now_expression())
+            .values(**values)
             .execution_options(synchronize_session=False)
         )
-        self._session.refresh(source, attribute_names=["dispatch_eligible_at"])
+        self._session.refresh(source, attribute_names=refresh_fields)
+
+    def _get_source_locked(
+        self, provider: str, region: str, board: str
+    ) -> Optional[JobSource]:
+        return self._session.execute(
+            select(JobSource)
+            .where(
+                JobSource.ats_provider == provider,
+                JobSource.api_region == region,
+                JobSource.board_identifier == board,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
 
     def register_source(self, reg: SourceRegistration) -> tuple[JobSource, str]:
         """Idempotent upsert by canonical identity.
@@ -316,7 +337,7 @@ class SourceRegistryService:
         'created' | 'updated' | 'unchanged'.
         """
         valid = validate_registration(reg)
-        source = self.get_source(
+        source = self._get_source_locked(
             valid.ats_provider, valid.api_region, valid.board_identifier
         )
         if source is None:
@@ -334,7 +355,7 @@ class SourceRegistryService:
             # The database server default covers direct inserts. Use an
             # explicit database wall-clock update here so PostgreSQL gets
             # clock_timestamp() rather than transaction-start now().
-            self._refresh_dispatch_eligible_at(source)
+            self._refresh_dispatch_eligible_at(source, initialize_schedule=True)
             return source, "created"
 
         changed = self._apply_updates(source, valid)
@@ -355,7 +376,7 @@ class SourceRegistryService:
         provider, region, board = validate_identity(
             ats_provider, api_region, board_identifier
         )
-        source = self.get_source(provider, region, board)
+        source = self._get_source_locked(provider, region, board)
         if source is None:
             raise SourceRegistryError(
                 f"Source not found for ({provider}, {region}, {board})."
@@ -363,7 +384,7 @@ class SourceRegistryService:
         was_active = bool(source.is_active)
         source.is_active = is_active
         if not was_active and is_active:
-            self._refresh_dispatch_eligible_at(source)
+            self._refresh_dispatch_eligible_at(source, initialize_schedule=True)
         else:
             self._session.flush()
         return source
@@ -432,8 +453,16 @@ class SourceRegistryService:
                 and not was_discoverable
                 and snapshot_from_source_row(source) is not None
             )
-            if became_active or repaired_active:
-                self._refresh_dispatch_eligible_at(source)
+            if became_active:
+                self._refresh_dispatch_eligible_at(
+                    source,
+                    initialize_schedule=True,
+                )
+            elif repaired_active:
+                self._refresh_dispatch_eligible_at(
+                    source,
+                    initialize_schedule=True,
+                )
         return changed
 
     def _plan_outcomes(
