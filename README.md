@@ -6,7 +6,7 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 ## Current Project Status
 
-**Documentation snapshot:** 29 December 2026
+**Documentation snapshot:** 31 December 2026
 
 **Current merged baseline:** `b665e2b` — `Merge pull request #1 from YashXBansal/validation/wp3-broker-integration`. PR #1 merged the Phase 2.5.7.3 WP3 broker-integration work into `main` on 29 December 2026.
 
@@ -16,7 +16,7 @@ The repository is developed in dependency-ordered phases. This README distinguis
 
 **Recent frontend milestones:** `78030ac` (catalogue), `39bedf8` (filters), `d205f6a` (dossier), and `19fd2a2` (authentication resilience). Earlier backend discovery milestones remain `895c119` (in-process board discovery) and `34a3a88` (distributed source lease lifecycle).
 
-**Recorded Alembic migration head:** `0008` — `0008_add_source_dispatch_claims_and_eligibility.py` adds dispatch eligibility metadata and durable source dispatch claims.
+**Recorded Alembic migration head:** `0009` — `0008_add_source_dispatch_claims_and_eligibility.py` adds dispatch eligibility metadata and durable source dispatch claims, and `0009_add_due_aware_source_scheduling.py` adds durable due-aware discovery scheduling fields to `JobSource`.
 
 **Latest user-reported backend verification (28 December 2026):**
 
@@ -36,6 +36,20 @@ The repository is developed in dependency-ordered phases. This README distinguis
 - Coverage includes real dispatch/worker execution, duplicate delivery, acknowledgement-loss and claim reclaim/fencing, stale-run reconciliation, test-only child-side fake connector injection, publisher/log redaction, ambiguous broker failure, readiness gating, and process/container child termination.
 - PR #1 was merged into `main` as `b665e2b`; the post-merge push-triggered Actions check also displayed a successful result.
 - This verifies the integration path in CI. It does not establish a production deployment, recurring dispatch schedule, live-provider certification, or exactly-once broker delivery.
+
+**Current Phase 2.5.8 WP2 due-aware source scheduling validation (31 December 2026, user-reported; documentation author did not execute these runs):**
+
+- **Focused WP2 regression:** 544 passed, 24 skipped.
+- **Full non-integration backend regression:** 1,402 passed, 5 skipped, 34 deselected.
+- **PostgreSQL-marked regression:** 34 passed against isolated test infrastructure.
+- **Schedule overflow regression:** 54 passed.
+- **Migration `0008` → `0009`:** successful on an isolated test database.
+- **Legacy bootstrap dry-run and apply:** successful.
+- **`git diff --check`:** passed, with only line-ending warnings.
+- **WP2 Linux broker integration workflow:** the newly updated workflow has not yet been validated against its exact latest version. Its new pre-`0009` compatibility check is **pending verification** and is not claimed to have passed.
+- **Database safety:** `jobsprint_db` has not been migrated by WP2. It remains at revision `0008` and must remain untouched; migration `0009` was verified only on isolated test databases.
+
+The WP3 Linux broker-integration verification above remains historical evidence at revision `0008`; it is not verification of the latest WP2 workflow revision.
 
 **Earlier Phase 2.5.6 verification (recorded in the previous documentation snapshot; exact execution date not recorded).**
 
@@ -92,7 +106,8 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.5.7.3 WP1 — Celery worker foundation:** complete in `5617ef2`; it introduced the Celery application, dispatch publisher, discovery task, PID-safe process context, lightweight lifecycle signal receivers, and worker configuration. WP1 alone was foundation code; WP3 subsequently connected and verified the real broker-backed execution path in Linux CI.
 - **Phase 2.5.7.3 WP2 — Operator dispatch and readiness:** complete in `2032c9c`; `dispatch_sources` is a one-shot dispatch CLI and `check_worker_readiness` is a read-only PostgreSQL/Alembic startup gate. It does not provide scheduling or HTTP endpoints.
 - **Phase 2.5.7.3 WP3 — Broker-backed worker integration:** complete and merged in PR #1 (`b665e2b`). The required Linux GitHub Actions job passed with a real Redis broker, PostgreSQL test databases, the built worker image, and an actual prefork worker container. The integration suite verifies claim consumption, duplicate delivery protection, acknowledgement-loss recovery, fencing, reconciliation, readiness gating, and redaction.
-- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.6 Units 1–5 did not add backend HTTP routes or database migrations. Migration `0008` was introduced later by Phase 2.5.7.2. The Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
+- **Phase 2.5.8 WP2 — Due-aware source scheduling:** implemented in the current working tree with migration `0009`; `JobSource.next_discovery_at` and `schedule_failure_count` drive due-aware dispatch, success intervals, capped failure backoff, valid provider `Retry-After` guidance, and reconciliation schedule updates. A bounded legacy bootstrap CLI is dry-run by default and requires `--apply` to persist schedules. Worker readiness now requires revision `0009` or a valid descendant. WP2 does not introduce a recurring scheduler, Celery Beat, or a new dispatch queue, and adds no public HTTP routes.
+- **Documentation/API boundary:** Phases 2.3, 2.4, authentication resilience, and Phase 2.5.1–2.5.6 Units 1–5 did not add backend HTTP routes or database migrations. Migration `0008` was introduced later by Phase 2.5.7.2, and migration `0009` was added by Phase 2.5.8 WP2. Neither WP2 nor earlier discovery milestones added public HTTP routes; the Jobs API remains the three routes last evidenced in live OpenAPI on 10 December 2026.
 
 ### Current milestone and remaining work
 
@@ -105,7 +120,8 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Phase 2.5.6 Units 1–5:** complete — Units 1–4 add BaseException-safe cleanup, graceful CLI shutdown, stale-run reconciliation service and CLI; Unit 5 documentation and regression record is complete at `518d263`.
 - **Current merged baseline:** `b665e2b` — WP3 merged into `main` through PR #1.
 - **Phase 2.5.7.3:** WP1, WP2, and WP3 are complete. A dedicated `discovery-worker` service is defined in Docker Compose, and the real Linux prefork execution path is verified by the mandatory GitHub Actions job.
-- **Phase 2.5 remains in progress.** Broker-backed execution is implemented and CI-validated, but dispatch is still initiated through the one-shot `dispatch_sources` CLI. There is no recurring scheduler/cadence for dispatch or reconciliation, and no automatic pagination of the reconciliation CLI. The transactional-outbox table exists, but its producer/dispatcher lifecycle is not operational. Automatic recovery of live-but-stuck executions, automatic posting-closure/reopening policy, and broad live-provider certification also remain outstanding. A live heartbeat can continue renewing a lease while the main execution thread is stuck; reconciliation must defer that active lease.
+- **Phase 2.5.8 WP2:** due-aware source scheduling is implemented in the current working tree with migration `0009`. It adds no recurring scheduler, Celery Beat schedule, or new dispatch queue; the existing one-shot dispatch path now selects due sources, and the bounded bootstrap CLI requires explicit `--apply` to change legacy schedules.
+- **Phase 2.5 remains in progress.** Broker-backed execution is implemented and CI-validated, but dispatch is still initiated through the one-shot `dispatch_sources` CLI. Due-aware scheduling constrains which sources the dispatcher can claim, but there is still no recurring scheduler/cadence for dispatch or reconciliation, and no automatic pagination of the reconciliation CLI. The transactional-outbox table exists, but its producer/dispatcher lifecycle is not operational. Automatic recovery of live-but-stuck executions, automatic posting-closure/reopening policy, and broad live-provider certification also remain outstanding. A live heartbeat can continue renewing a lease while the main execution thread is stuck; reconciliation must defer that active lease.
 - **Next engineering scope within Phase 2.5:** specify the scheduled dispatch/reconciliation runtime and outbox lifecycle; separately define evidence-based posting availability/closure semantics and repeatable live-provider verification.
 - **Phase 2.6:** candidate-job matching and relevance ranking — planned after automated ingestion is operational.
 - **Phase 2.7:** job alerts and notifications — planned.
@@ -113,7 +129,7 @@ At the 11 December 2026 Phase 2.2.5 checkpoint, deterministic end-to-end integra
 - **Remaining geographic work:** GeoNames alternate-name import, authoritative ISO 3166-2 crosswalk verification, broader location-string resolution/ambiguity handling, and a separately authorized Admin2 policy.
 - **External ATS verification:** a single user-run manual-ingestion smoke test succeeded. Phase 2.5.3 discovery tests use mocked connector responses; repeatable live-provider reliability/rate-limit checks and recurring scheduled polls remain outstanding.
 
-> **Status rule:** the presence of a connector, table, DTO, lease, outbox row, or Celery dependency does not by itself mean automated discovery is scheduled. A Compose `discovery-worker` service and CI-validated broker execution path exist, but no recurring production dispatch scheduler or transactional-outbox dispatcher is claimed as operational. `closed_at IS NULL` is not proof that a job is currently open.
+> **Status rule:** the presence of a connector, table, DTO, lease, outbox row, schedule field, or Celery dependency does not by itself mean automated discovery runs on a timer. Due-aware scheduling constrains existing one-shot dispatch selection, but no recurring production dispatch scheduler, Celery Beat schedule, separate dispatch queue, or transactional-outbox dispatcher is claimed as operational. `closed_at IS NULL` is not proof that a job is currently open.
 
 ## Phase numbering and roadmap
 
@@ -150,6 +166,7 @@ The canonical sequence below preserves the frontend integration milestone **2.3*
 | **2.5.7.3 WP1** | Celery worker foundation: app, task, publisher, process context, lifecycle signals, and worker settings                                  | Complete (`5617ef2`)                                                                                             |
 | **2.5.7.3 WP2** | Operator dispatch CLI and worker readiness CLI                                                                                            | Complete (`2032c9c`)                                                                                             |
 | **2.5.7.3 WP3** | Broker-backed worker integration and runtime verification                                                                                | Complete; merged in PR #1 (`b665e2b`), Linux CI passed on 29 December 2026                                       |
+| **2.5.8 WP2** | Due-aware source scheduling, migration `0009`, Retry-After integration, and bounded legacy schedule bootstrap CLI                             | Implemented in working tree; user-reported focused, regression, PostgreSQL, migration, and bootstrap checks passed; latest WP2 Linux broker workflow validation pending |
 | **2.6**   | Candidate-job matching and relevance ranking                                                                                                  | Planned                                                                                                          |
 | **2.7**   | Job alerts and notifications                                                                                                                  | Planned                                                                                                          |
 | **Later** | Human-approved application automation                                                                                                         | Planned                                                                                                          |
@@ -175,7 +192,7 @@ GeoNames dataset and importer details are supporting workstreams within the Phas
 
 The job domain includes `JobSource`, `Job`, `JobSourcePosting`, `JobSkill`, and `DiscoveryRun`. Later additive migrations provide source API region, requisition IDs, normalized posting snapshots, content-hash versioning, geographic places/aliases/regions, posting locations, remote eligibility, candidate location preferences, source-execution leases, and a transactional-outbox table.
 
-The current migration head is recorded as `0008`. Migration `0008_add_source_dispatch_claims_and_eligibility.py` belongs to Phase 2.5.7.2 and adds `dispatch_eligible_at` to source records plus the durable `source_dispatch_claims` table for broker-independent dispatch claims. It follows `0007`; Phase 2.5.7.3 WP1–WP3 required no additional migration. The worker runtime is now present in Docker Compose and its broker-backed execution path is CI-validated. The separate existence of the transactional-outbox table does not mean an outbox producer/dispatcher or recurring scheduler is operational.
+The current migration head is recorded as `0009`. Migration `0008_add_source_dispatch_claims_and_eligibility.py` belongs to Phase 2.5.7.2 and adds `dispatch_eligible_at` to source records plus the durable `source_dispatch_claims` table for broker-independent dispatch claims. It follows `0007`; Phase 2.5.7.3 WP1–WP3 required no additional migration. Migration `0009_add_due_aware_source_scheduling.py` belongs to Phase 2.5.8 WP2 and adds nullable `JobSource.next_discovery_at` plus non-null `JobSource.schedule_failure_count` (default `0`, constrained nonnegative) and a due-source index. Existing rows remain with `next_discovery_at = NULL` until explicitly bootstrapped; no legacy deadline is backfilled by the migration. The worker runtime is present in Docker Compose and its historical WP3 broker-backed execution path was CI-validated at revision `0008`; validation of the latest WP2 integration workflow is pending. The separate existence of the transactional-outbox table does not mean an outbox producer/dispatcher or recurring scheduler is operational.
 
 #### ATS connector adapters
 
@@ -432,7 +449,48 @@ The Phase 2.5.3 discovery service remains callable in-process, and the Phase 2.5
 
 **Historical verification:** latest user-reported regression results for earlier checkpoints are recorded in the sections above. No HTTP route or migration was added by Phase 2.5.6 Units 1–4; migration `0008` was subsequently added by Phase 2.5.7.2. The 28 December 2026 WP1/WP2 and PostgreSQL evidence is recorded in the current status section above.
 
-#### Operator CLI usage (Phase 2.5.5–2.5.6)
+#### Phase 2.5.8 WP2 — Due-aware source scheduling (implemented in working tree)
+
+Migration `0009_add_due_aware_source_scheduling.py` adds two scheduling fields to `JobSource`:
+
+- `next_discovery_at` — nullable, timezone-aware due deadline. It remains `NULL` for pre-existing rows after migration so legacy sources are not treated as immediately due; new direct inserts receive a database `now()` default. Bootstrap assigns explicit deadlines to legacy rows.
+- `schedule_failure_count` — non-null failure streak with default `0` and a nonnegative constraint. Successful or partially successful executions reset it to `0`; failed execution/reconciliation outcomes apply bounded retry backoff and increment it.
+
+The migration is guarded on downgrade: it refuses to drop the scheduling columns and index while any source has schedule state to lose. Existing rows are not backfilled or rewritten by the upgrade.
+
+Scheduling behavior is integrated into the existing discovery/dispatch lifecycle rather than a new worker architecture:
+
+- `SourceDispatchService` selects and claims only active, eligible, due sources using database time (`clock_timestamp()` on PostgreSQL), and revalidates due state, claim, lease, and running-run constraints under lock before consuming or advancing a claim. Future-scheduled, inactive, leased, already-claimed, or currently running sources are not dispatched prematurely.
+- `DiscoverySchedulePolicy` supplies the global success interval, optional provider-specific success overrides, min/max bounds, and capped exponential retry backoff. Successful `completed` and `partial` runs use the success interval and reset the schedule failure count; failed runs use retry backoff and increment it. Schedule updates occur in the fenced run/source finalization transaction using database time.
+- Valid provider `Retry-After` guidance is honored rather than shortened by the local retry cap: delta-seconds and strict HTTP-date forms are parsed by the connector layer, malformed or unrepresentable values fall back to normal bounded retry behavior, and exhausted rate-limit outcomes propagate valid guidance to finalization. HTTP-date deadlines remain durable absolute deadlines. Schedule deadline arithmetic is capped at the maximum representable timezone-aware UTC datetime, preventing accepted extreme delays from overflowing finalization.
+- Stale-run reconciliation updates only a matching expired/released schedule generation; active matching leases, missing/unknown lease state, ambiguous fencing, or invalid metadata defer reconciliation without changing the source schedule. Lease/fencing and stale-worker protections remain intact.
+- `SourceRegistryService` initializes an immediately due database-clock schedule for newly registered sources and explicitly reactivated sources; ordinary metadata repair preserves existing schedule state.
+
+Legacy schedule bootstrap is a bounded, operator-triggered CLI:
+
+```bash
+docker compose exec backend python -m app.cli.bootstrap_source_schedules \
+  --rollout-start-at 2026-12-31T00:00:00Z \
+  --spread-window-seconds 86400
+```
+
+It is **dry-run by default** and is read-only unless `--apply` is supplied. `--limit` defaults to `100` and must be at most `500`; the service locks a bounded page on PostgreSQL with `FOR UPDATE SKIP LOCKED`, skips inactive legacy rows, and maps each active legacy source deterministically across the rollout window using a SHA-256 offset over `provider:source_id`. Re-running skips rows that already have a deadline. Exit codes are `0` success/dry-run, `1` bootstrap failure, and `2` invalid arguments. To persist a bounded page:
+
+```bash
+docker compose exec backend python -m app.cli.bootstrap_source_schedules \
+  --rollout-start-at 2026-12-31T00:00:00Z \
+  --spread-window-seconds 86400 --limit 100 --apply
+```
+
+Repeat explicit `--apply` invocations while the reported `remaining_active` count is nonzero; the CLI never automatically paginates.
+
+Worker readiness `python -m app.cli.check_worker_readiness` now requires Alembic revision `0009` or a compatible descendant whose ancestry includes `0009`; revision `0008` and older are rejected. It remains read-only and does not run migrations.
+
+**Boundary:** WP2 does not introduce a recurring scheduler, Celery Beat schedule, or a new dispatch queue. The existing `dispatch_sources` CLI remains one-shot and must be invoked by deployment automation; due-aware fields only constrain which sources that invocation can claim. Reconciliation also remains manual. WP2 adds no public HTTP routes; the three Jobs API routes remain the only job endpoints.
+
+**Verification record (31 December 2026, user-reported):** focused WP2 regression 544 passed / 24 skipped; full non-integration backend regression 1,402 passed / 5 skipped / 34 deselected; PostgreSQL-marked regression 34 passed; schedule overflow regression 54 passed; migration `0008` → `0009` successful on an isolated test database; legacy bootstrap dry-run and apply successful; `git diff --check` passed with only line-ending warnings. The latest WP2 Linux broker integration workflow version is **not yet validated**, and its new pre-`0009` compatibility check is pending. Historical WP3 broker CI verification at revision `0008` remains historical evidence only. `jobsprint_db` remains at revision `0008` and was not migrated or modified.
+
+#### Operator CLI usage (Phase 2.5.5–2.5.6, and Phase 2.5.8 WP2)
 
 Run these commands from the repository environment; replace UUID/timestamp placeholders and use only approved sources. No credentials or tokens are accepted as arguments. Exit-code summaries follow the examples.
 
@@ -470,6 +528,18 @@ docker compose exec backend python -m app.cli.reconcile_runs --all --stale-befor
 
 Reconciliation exit codes: `0` no failed or deferred candidates (including empty and skipped-only); `1` failed candidate, unexpected error, or disposal failure; `2` argument/usage error; `3` deferred candidate(s) with no failures; `130` KeyboardInterrupt.
 
+Legacy schedule bootstrap (`app.cli.bootstrap_source_schedules`) is dry-run by default and read-only without `--apply`. It requires both `--rollout-start-at` (timezone-aware ISO-8601) and `--spread-window-seconds` (positive integer), accepts `--limit` from 1 to 500 (default 100), and persists changes only when `--apply` is supplied:
+
+```bash
+# Inspect the next bounded page without changing source schedules
+docker compose exec backend python -m app.cli.bootstrap_source_schedules --rollout-start-at 2026-12-31T00:00:00Z --spread-window-seconds 86400 --limit 100
+
+# Persist that page
+docker compose exec backend python -m app.cli.bootstrap_source_schedules --rollout-start-at 2026-12-31T00:00:00Z --spread-window-seconds 86400 --limit 100 --apply
+```
+
+Bootstrap exit codes: `0` success; `1` unexpected failure or engine-disposal warning; `2` argument/usage error. The command processes one bounded page and never loops automatically.
+
 #### Recent commit history
 
 | Commit | Description |
@@ -483,13 +553,14 @@ Reconciliation exit codes: `0` no failed or deferred candidates (including empty
 
 #### Dispatch and readiness CLIs (Phase 2.5.7.3)
 
-Source registry synchronization (`sync_sources`), in-process discovery (`discover`), stale-run reconciliation (`reconcile_runs`), broker dispatch (`dispatch_sources`), and worker startup readiness (`check_worker_readiness`) are separate operator/runtime responsibilities:
+Source registry synchronization (`sync_sources`), legacy schedule bootstrap (`bootstrap_source_schedules`), in-process discovery (`discover`), stale-run reconciliation (`reconcile_runs`), broker dispatch (`dispatch_sources`), and worker startup readiness (`check_worker_readiness`) are separate operator/runtime responsibilities:
 
 - `sync_sources` validates and synchronizes the declarative ATS source manifest; it does not dispatch or execute discovery.
+- `bootstrap_source_schedules` initializes one bounded page of legacy active sources whose `next_discovery_at` is `NULL`; it is dry-run by default and requires `--apply` to persist changes.
 - `discover` executes the existing in-process discovery lifecycle for an explicit source scope.
 - `reconcile_runs` reconciles one bounded page of eligible stale running records; it does not dispatch new work.
-- `dispatch_sources` claims and publishes one dispatch batch through the existing `SourceDispatchService` and `CeleryDispatchPublisher`; it does not start a Celery worker or scheduler.
-- `check_worker_readiness` is a separate short-lived read-only process that verifies PostgreSQL and Alembic revision compatibility before a worker parent starts.
+- `dispatch_sources` claims and publishes one dispatch batch through the existing `SourceDispatchService` and `CeleryDispatchPublisher`; it claims only due sources under WP2 and does not start a Celery worker or scheduler.
+- `check_worker_readiness` is a separate short-lived read-only process that verifies PostgreSQL and Alembic revision compatibility before a worker parent starts; WP2 requires revision `0009` or a compatible descendant.
 - `discovery-worker` is the separate Docker Compose service that passes the readiness gate and then runs the Celery worker to consume the configured queue; it is not started by `dispatch_sources`.
 
 Dispatch operator usage:
@@ -510,7 +581,7 @@ Worker readiness usage:
 docker compose exec backend python -m app.cli.check_worker_readiness
 ```
 
-`check_worker_readiness` accepts no command-line arguments. It requires PostgreSQL, executes `SELECT 1`, validates Alembic revision compatibility, and returns fixed success/failure output. Exit codes are `0` success, `1` readiness failure/timeout/incompatible state, `2` unexpected arguments or invalid configuration, and `130` interruption.
+`check_worker_readiness` accepts no command-line arguments. It requires PostgreSQL, executes `SELECT 1`, validates that the Alembic database state is at revision `0009` or a compatible descendant whose ancestry includes `0009`, and returns fixed success/failure output. Revision `0008` and older are rejected. It never runs migrations. Exit codes are `0` success, `1` readiness failure/timeout/incompatible state, `2` unexpected arguments or invalid configuration, and `130` interruption.
 
 ## Technology Stack
 
@@ -537,10 +608,10 @@ JobSprint/
 │   └── ARCHITECTURE.md
 ├── docker-compose.yml
 ├── backend/
-│   ├── alembic/versions/       # migrations 0001 through 0008
+│   ├── alembic/versions/       # migrations 0001 through 0009
 │   ├── app/
 │   │   ├── api/v1/             # auth, profile/resume, and jobs routes
-│   │   ├── cli/                # registry, discovery, reconciliation, dispatch, and readiness CLIs
+│   │   ├── cli/                # registry, schedule bootstrap, discovery, reconciliation, dispatch, and readiness CLIs
 │   │   ├── worker/             # Celery app, publisher, task, process context, and lifecycle signals
 │   │   ├── core/               # settings, security, database session
 │   │   ├── models/             # user, profile, resume, job, geographic models
@@ -551,6 +622,8 @@ JobSprint/
 │   │       ├── discovery_runtime.py
 │   │       ├── discovery_worker_boundary.py
 │   │       ├── discovery_run_reconciliation_service.py
+│   │       ├── discovery_schedule_policy.py
+│   │       ├── legacy_schedule_bootstrap.py
 │   │       ├── source_dispatch_service.py
 │   │       ├── source_eligibility.py
 │   │       ├── source_execution_lease_service.py
@@ -612,7 +685,7 @@ docker compose exec backend alembic upgrade head
 docker compose exec backend alembic current
 ```
 
-The recorded migration head for this documentation snapshot is `0008`.
+The recorded migration head for this documentation snapshot is `0009`. Upgrade isolated environments from `0008` to `0009`, then review the dry-run bootstrap output before applying legacy schedules. Do not migrate the protected `jobsprint_db` as part of local verification; it remains at `0008` until an approved deployment applies the migration.
 
 Run the backend test suite:
 
@@ -692,7 +765,7 @@ git diff --cached --check
 
 Phase 2.5.7.3 WP1–WP3 is complete. The remaining work is operational automation and domain policy, not the broker-integration milestone:
 
-- **Scheduled dispatch and reconciliation runtime:** define the scheduler/trigger, dispatch cadence, bounded batch policy, reconciliation cadence and pagination ownership, leadership/duplicate-trigger behavior, process supervision, graceful shutdown, health checks, and operator visibility. The `discovery-worker` service consumes queued tasks, but `dispatch_sources` is still a one-shot CLI and is not scheduled. `reconcile_runs` is also a manual, state-changing one-shot CLI.
+- **Scheduled dispatch and reconciliation runtime:** define the scheduler/trigger, dispatch cadence, bounded batch policy, reconciliation cadence and pagination ownership, leadership/duplicate-trigger behavior, process supervision, graceful shutdown, health checks, and operator visibility. Phase 2.5.8 WP2 makes dispatch claims due-aware by reading `JobSource.next_discovery_at`, but it does not add a scheduler, Celery Beat, or a new queue. The `discovery-worker` service consumes queued tasks, while `dispatch_sources` remains a one-shot CLI that must be invoked externally. `reconcile_runs` is also a manual, state-changing one-shot CLI.
 - **Transactional outbox lifecycle:** implement and validate the outbox producer, publisher/dispatcher, retry/lease/claim policy, idempotent delivery semantics, observability, and recovery. The database table exists; a working producer/dispatcher lifecycle is not yet operational.
 - **Availability lifecycle:** define evidence-based posting verification and closure rules. A missed posting in one poll or a source outage must not automatically be treated as closed. Distinguish observed, stale/unverified, temporarily unavailable, and confirmed closed states; preserve `closed_at` until an explicit policy authorizes a transition.
 - **One-shot reconciliation and live-heartbeat limitation:** `reconcile_runs` processes one bounded page per invocation and does not automatically paginate, release leases, or update source health. A live heartbeat can keep renewing a lease even when the main execution thread is stuck; reconciliation defers that active lease and must not reclaim it. There is no automatic recovery for live-but-stuck executions.

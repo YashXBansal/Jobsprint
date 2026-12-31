@@ -30,7 +30,12 @@ from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
-from app.models.job import DiscoveryRun, JobSource, SourceDispatchClaim
+from app.models.job import (
+    DiscoveryRun,
+    JobSource,
+    SourceDispatchClaim,
+    SourceExecutionLease,
+)
 from app.services.source_eligibility import (
     clean_optional_str,
     dispatch_eligibility_reason,
@@ -248,10 +253,14 @@ class _StaleCandidate(Exception):
 
 class _RejectedNonDispatchable(Exception):
     def __init__(
-        self, source_id: uuid.UUID, rotation_key: Optional[datetime]
+        self,
+        source_id: uuid.UUID,
+        due_at: datetime,
+        rotation_key: Optional[datetime],
     ) -> None:
         super().__init__("non-dispatchable candidate")
         self.source_id = source_id
+        self.due_at = due_at
         self.rotation_key = rotation_key
 
 
@@ -523,11 +532,13 @@ class SourceDispatchService:
         """Return a bounded, read-only dispatch preview.
 
         By default only currently dispatch-eligible/claimable rows are listed
-        in deterministic rotation order. With ``include_ineligible=True`` the
-        first ``limit`` rows in rotation order are inspected and shared reason
+        by oldest due deadline, then deterministic rotation order. With
+        ``include_ineligible=True`` the first ``limit`` rows in that order
+        are inspected and shared reason
         codes (``SourceInactive``, ``SourceNotDiscoverable``,
-        ``DispatchClaimed``) are reported. No locks, writes, runs, or lease
-        checks occur.
+        ``SourceNotDue``, ``DispatchClaimed``, ``SourceLeased``, and
+        ``DiscoveryRunActive``) are reported. No locks or writes occur; lease
+        and running-run state are inspected with SELECT-only queries.
         """
         validated_limit = self._validate_limit(limit)
         session = self._session_factory()
@@ -537,18 +548,40 @@ class SourceDispatchService:
                 now_expr = _db_now_expr(session)
                 claim_alias = aliased(SourceDispatchClaim)
                 rotation = rotation_key_expression(claim_alias)
+                live_lease = (
+                    select(SourceExecutionLease.source_id)
+                    .where(
+                        SourceExecutionLease.source_id == JobSource.id,
+                        SourceExecutionLease.lease_expires_at > now_expr,
+                    )
+                    .exists()
+                )
+                running_run = (
+                    select(DiscoveryRun.id)
+                    .where(
+                        DiscoveryRun.source_id == JobSource.id,
+                        DiscoveryRun.status == "running",
+                    )
+                    .exists()
+                )
                 stmt = (
                     select(
                         JobSource,
                         claim_alias.state,
                         claim_alias.authorization_expires_at,
                         claim_alias.claimed_at,
+                        live_lease.label("has_live_lease"),
+                        running_run.label("has_running_run"),
                     )
                     .outerjoin(
                         claim_alias,
                         claim_alias.source_id == JobSource.id,
                     )
-                    .order_by(rotation.asc(), JobSource.id.asc())
+                    .order_by(
+                        JobSource.next_discovery_at.asc().nulls_last(),
+                        rotation.asc(),
+                        JobSource.id.asc(),
+                    )
                     .limit(validated_limit)
                 )
                 if not include_ineligible:
@@ -562,7 +595,14 @@ class SourceDispatchService:
                 db_now = session.execute(select(now_expr)).scalar_one()
                 rows = session.execute(stmt).all()
                 items: list[DispatchPreviewItem] = []
-                for source, claim_state, claim_auth_expires, claim_claimed_at in rows:
+                for (
+                    source,
+                    claim_state,
+                    claim_auth_expires,
+                    claim_claimed_at,
+                    has_live_lease,
+                    has_running_run,
+                ) in rows:
                     provider, region, board, company = _identity_from_source(
                         source
                     )
@@ -576,6 +616,8 @@ class SourceDispatchService:
                         claim_state=claim_state,
                         claim_authorization_expires_at=claim_auth_expires,
                         db_now=db_now,
+                        has_live_lease=bool(has_live_lease),
+                        has_running_run=bool(has_running_run),
                     )
                     if include_ineligible or eligible:
                         items.append(
@@ -624,6 +666,7 @@ class SourceDispatchService:
 
         stale_attempts = 0
         mismatch_skips = 0
+        after_due: Optional[datetime] = None
         after_key: Optional[datetime] = None
         after_id: Optional[uuid.UUID] = None
 
@@ -638,6 +681,7 @@ class SourceDispatchService:
                 outcome = self._claim_next_tx(
                     batch_id,
                     excluded=excluded,
+                    after_due=after_due,
                     after_key=after_key,
                     after_id=after_id,
                 )
@@ -672,6 +716,7 @@ class SourceDispatchService:
                     "eligibility mismatch.",
                     exc.source_id,
                 )
+                after_due = exc.due_at
                 after_key = exc.rotation_key
                 after_id = exc.source_id
                 continue
@@ -711,6 +756,7 @@ class SourceDispatchService:
         batch_id: uuid.UUID,
         *,
         excluded: set[uuid.UUID],
+        after_due: Optional[datetime],
         after_key: Optional[datetime],
         after_id: Optional[uuid.UUID],
     ) -> ClaimNextOutcome:
@@ -747,17 +793,30 @@ class SourceDispatchService:
                 )
                 if excluded:
                     stmt = stmt.where(JobSource.id.notin_(list(excluded)))
-                if after_key is not None and after_id is not None:
+                if (
+                    after_due is not None
+                    and after_key is not None
+                    and after_id is not None
+                ):
                     stmt = stmt.where(
                         or_(
-                            rotation > after_key,
+                            JobSource.next_discovery_at > after_due,
                             and_(
+                                JobSource.next_discovery_at == after_due,
+                                rotation > after_key,
+                            ),
+                            and_(
+                                JobSource.next_discovery_at == after_due,
                                 rotation == after_key,
                                 JobSource.id > after_id,
                             ),
                         )
                     )
-                stmt = stmt.order_by(rotation.asc(), JobSource.id.asc()).limit(1)
+                stmt = stmt.order_by(
+                    JobSource.next_discovery_at.asc(),
+                    rotation.asc(),
+                    JobSource.id.asc(),
+                ).limit(1)
                 if dialect == "postgresql":
                     stmt = stmt.with_for_update(
                         of=JobSource, skip_locked=True
@@ -797,6 +856,22 @@ class SourceDispatchService:
                 ).scalar_one_or_none()
 
                 db_now = session.execute(select(now_expr)).scalar_one()
+                lease = session.execute(
+                    select(SourceExecutionLease)
+                    .where(
+                        SourceExecutionLease.source_id == candidate_source_id
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                running_run_id = session.execute(
+                    select(DiscoveryRun.id)
+                    .where(
+                        DiscoveryRun.source_id == candidate_source_id,
+                        DiscoveryRun.status == "running",
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
 
                 fresh_state = fresh_claim.state if fresh_claim is not None else None
                 fresh_version = (
@@ -816,6 +891,8 @@ class SourceDispatchService:
                     or fresh_source.dispatch_eligible_at
                     != candidate_source_eligible_at
                     or not bool(fresh_source.is_active)
+                    or fresh_source.next_discovery_at is None
+                    or fresh_source.next_discovery_at > db_now
                 ):
                     raise _StaleCandidate()
 
@@ -824,6 +901,14 @@ class SourceDispatchService:
                     and fresh_claim.state == "active"
                     and fresh_claim.authorization_expires_at > db_now
                 ):
+                    raise _StaleCandidate()
+                if (
+                    lease is not None
+                    and lease.lease_expires_at is not None
+                    and lease.lease_expires_at > db_now
+                ):
+                    raise _StaleCandidate()
+                if running_run_id is not None:
                     raise _StaleCandidate()
 
                 snapshot = snapshot_from_source_row(fresh_source)
@@ -834,7 +919,9 @@ class SourceDispatchService:
                         else fresh_source.dispatch_eligible_at
                     )
                     raise _RejectedNonDispatchable(
-                        fresh_source.id, fresh_rotation
+                        fresh_source.id,
+                        fresh_source.next_discovery_at,
+                        fresh_rotation,
                     )
 
                 token = self._new_token()

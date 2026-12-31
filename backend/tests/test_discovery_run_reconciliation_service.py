@@ -13,6 +13,7 @@ from app.services.discovery_run_reconciliation_service import (
     DiscoveryRunReconciliationCursor,
     DiscoveryRunReconciliationService,
 )
+from app.services.discovery_schedule_policy import DiscoverySchedulePolicy
 
 
 @pytest.fixture
@@ -184,6 +185,45 @@ def test_reconciles_old_run_when_matching_lease_expired(db_session, session_fact
     assert _refresh(db_session, run_id).status == "failed"
 
 
+def test_reconciliation_caps_extreme_retry_delay_at_max_utc_datetime(
+    db_session, session_factory
+):
+    max_delay = 253_402_300_799
+    service = DiscoveryRunReconciliationService(
+        session_factory,
+        schedule_policy=DiscoverySchedulePolicy(
+            success_interval_seconds=60,
+            provider_success_intervals={},
+            minimum_interval_seconds=60,
+            maximum_interval_seconds=60,
+            retry_base_seconds=max_delay,
+            retry_max_seconds=max_delay,
+        ),
+    )
+    source = _seed_source(db_session)
+    source.schedule_failure_count = 2
+    _seed_lease(db_session, source.id, fencing_version=3, state="expired")
+    run = _seed_run(db_session, source.id, metadata={"fencing_version": 3})
+    run_id = run.id
+    source_id = source.id
+    db_session.commit()
+
+    summary = service.reconcile_stale_runs(stale_before=_cutoff())
+
+    assert summary.reconciled_count == 1
+    assert summary.items[0].disposition == "reconciled"
+    assert summary.items[0].reason == "matching_lease_expired"
+    assert _refresh(db_session, run_id).status == "failed"
+    db_session.expire_all()
+    refreshed_source = db_session.get(JobSource, source_id)
+    assert refreshed_source is not None
+    assert refreshed_source.schedule_failure_count == 3
+    next_discovery_at = refreshed_source.next_discovery_at
+    if next_discovery_at.tzinfo is None:
+        next_discovery_at = next_discovery_at.replace(tzinfo=timezone.utc)
+    assert next_discovery_at == datetime.max.replace(tzinfo=timezone.utc)
+
+
 def test_defers_run_while_matching_lease_is_active(db_session, session_factory):
     source = _seed_source(db_session)
     _seed_lease(db_session, source.id, fencing_version=3, state="active")
@@ -245,26 +285,33 @@ def test_legacy_run_without_fencing_version_is_deferred_if_lease_active(
     summary = _run_service(session_factory).reconcile_stale_runs(stale_before=_cutoff())
 
     assert summary.deferred_count == 1
-    assert summary.items[0].reason == "legacy_run_with_active_lease"
+    assert summary.items[0].reason == "run_fencing_version_missing"
     assert _refresh(db_session, run_id).status == "running"
 
 
-def test_legacy_run_without_fencing_version_is_reconciled_if_lease_inactive(
-    db_session, session_factory
+@pytest.mark.parametrize("lease_state", ["active", "expired", "released"])
+def test_legacy_run_without_fencing_version_is_deferred_for_any_lease_state(
+    db_session, session_factory, lease_state
 ):
     source = _seed_source(db_session)
-    _seed_lease(db_session, source.id, fencing_version=6, state="released")
+    _seed_lease(db_session, source.id, fencing_version=6, state=lease_state)
     run = _seed_run(db_session, source.id, metadata={"legacy": True})
     run_id = run.id
+    deadline = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    source.next_discovery_at = deadline
+    source.schedule_failure_count = 4
     db_session.commit()
 
     summary = _run_service(session_factory).reconcile_stale_runs(stale_before=_cutoff())
 
-    assert summary.reconciled_count == 1
-    assert summary.items[0].reason == "legacy_run_without_active_lease"
-    reconciled = _refresh(db_session, run_id)
-    assert reconciled.status == "failed"
-    assert reconciled.execution_metadata["legacy"] is True
+    assert summary.reconciled_count == 0
+    assert summary.deferred_count == 1
+    assert summary.items[0].reason == "run_fencing_version_missing"
+    deferred = _refresh(db_session, run_id)
+    assert deferred.status == "running"
+    refreshed_source = db_session.get(JobSource, source.id)
+    assert refreshed_source.next_discovery_at.replace(tzinfo=timezone.utc) == deadline
+    assert refreshed_source.schedule_failure_count == 4
 
 
 def test_missing_lease_row_fails_closed(db_session, session_factory):

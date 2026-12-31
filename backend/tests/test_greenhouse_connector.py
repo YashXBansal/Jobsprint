@@ -399,7 +399,7 @@ def test_greenhouse_http_429_delta_seconds_retry_after():
         nonlocal attempts
         attempts += 1
         if attempts < 3:
-            return httpx.Response(429, headers={"Retry-After": "0.1"})
+            return httpx.Response(429, headers={"Retry-After": "1"})
         return httpx.Response(200, json={"jobs": [{"id": 1, "title": "Job 1", "absolute_url": "https://example.com/1"}]})
 
     transport = httpx.MockTransport(handler)
@@ -409,7 +409,7 @@ def test_greenhouse_http_429_delta_seconds_retry_after():
     assert len(postings) == 1
     assert attempts == 3
     assert len(sleeps) == 2
-    assert sleeps[0] == 0.1
+    assert sleeps[0] == 1.0
 
 
 def test_greenhouse_http_429_exhausted_retries():
@@ -419,7 +419,7 @@ def test_greenhouse_http_429_exhausted_retries():
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        return httpx.Response(429, headers={"Retry-After": "0.1"})
+        return httpx.Response(429, headers={"Retry-After": "1"})
 
     transport = httpx.MockTransport(handler)
     connector = GreenhouseConnector(transport=transport, max_retries=2, sleep_func=lambda s: sleeps.append(s))
@@ -427,50 +427,256 @@ def test_greenhouse_http_429_exhausted_retries():
     with pytest.raises(ConnectorRateLimitError) as exc_info:
         connector.fetch_postings(config)
     assert "Rate limit exceeded" in str(exc_info.value)
+    assert exc_info.value.retry_after == 1.0
+    assert exc_info.value.retry_after_at is None
     assert attempts == 3  # Initial attempt + 2 retries
     assert len(sleeps) == 2
 
 
-def test_greenhouse_http_429_max_retry_delay_respected():
+def test_greenhouse_http_429_local_backoff_is_capped():
     sleeps = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, headers={"Retry-After": "100.0"})
-
-    transport = httpx.MockTransport(handler)
-    connector = GreenhouseConnector(transport=transport, max_retries=1, max_retry_delay=2.5, sleep_func=lambda s: sleeps.append(s))
-    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Stripe", board_identifier="delay-cap")
-    with pytest.raises(ConnectorRateLimitError):
-        connector.fetch_postings(config)
-    
-    assert len(sleeps) == 1
-    assert sleeps[0] <= 2.5
-
-
-def test_greenhouse_http_429_http_date_retry_after():
     attempts = 0
-    sleeps = []
-
-    def mock_sleep(seconds: float):
-        sleeps.append(seconds)
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            future_dt = datetime.now(timezone.utc) + timedelta(seconds=1.5)
-            date_str = future_dt.strftime("%a, %d %b %Y %H:%M:%S GMT")
-            return httpx.Response(429, headers={"Retry-After": date_str})
-        return httpx.Response(200, json={"jobs": [{"id": 1, "title": "Job 1", "absolute_url": "https://example.com/1"}]})
+            return httpx.Response(429)
+        return httpx.Response(200, json={"jobs": []})
 
     transport = httpx.MockTransport(handler)
-    connector = GreenhouseConnector(transport=transport, max_retries=3, sleep_func=mock_sleep)
-    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Stripe", board_identifier="ratelimited-future-date")
-    postings = connector.fetch_postings(config)
-    assert len(postings) == 1
-    assert attempts == 2
-    assert len(sleeps) == 1
-    assert sleeps[0] >= 0.0
+    connector = GreenhouseConnector(transport=transport, max_retries=1, max_retry_delay=0.25, sleep_func=lambda s: sleeps.append(s))
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Stripe", board_identifier="delay-cap")
+    assert connector.fetch_postings(config) == []
+    assert sleeps == [0.25]
+
+
+def test_greenhouse_http_429_long_provider_delay_defers_without_sleep(caplog):
+    attempts = 0
+    sleeps = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        return httpx.Response(200, json={"jobs": []})
+
+    transport = httpx.MockTransport(handler)
+    connector = GreenhouseConnector(
+        transport=transport,
+        max_retries=1,
+        max_retry_delay=2.5,
+        sleep_func=lambda seconds: sleeps.append(seconds),
+    )
+    config = ConnectorSourceConfig(ats_provider="greenhouse", company_name="Stripe", board_identifier="long-delay")
+    with pytest.raises(ConnectorRateLimitError) as exc_info:
+        connector.fetch_postings(config)
+    assert exc_info.value.retry_after == 120.0
+    assert exc_info.value.retry_after_at is None
+    assert "120" not in str(exc_info.value)
+    assert attempts == 1
+    assert sleeps == []
+    assert "120" not in caplog.text
+
+
+def test_greenhouse_http_429_short_provider_date_defers_with_absolute_deadline():
+    attempts = 0
+    sleeps = []
+    true_now = datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    retry_at = true_now + timedelta(seconds=60)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": retry_at.strftime("%a, %d %b %Y %H:%M:%S GMT")},
+        )
+
+    connector = GreenhouseConnector(
+        transport=httpx.MockTransport(handler),
+        max_retries=3,
+        max_retry_delay=40,
+        sleep_func=sleeps.append,
+        # The app clock is 30 seconds ahead, so the parsed relative delay is
+        # only 30 seconds (inside the local retry budget). The absolute date
+        # must still be deferred rather than slept/retried locally.
+        clock_func=lambda: true_now + timedelta(seconds=30),
+    )
+    config = ConnectorSourceConfig(
+        ats_provider="greenhouse",
+        company_name="Stripe",
+        board_identifier="short-date",
+    )
+
+    with pytest.raises(ConnectorRateLimitError) as exc_info:
+        connector.fetch_postings(config)
+
+    assert attempts == 1
+    assert sleeps == []
+    assert exc_info.value.retry_after == 30.0
+    assert exc_info.value.retry_after_at == retry_at
+
+
+def test_greenhouse_http_429_long_provider_date_defers_with_absolute_deadline():
+    attempts = 0
+    sleeps = []
+    retry_at = datetime(2025, 1, 1, 0, 1, 0, tzinfo=timezone.utc)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": retry_at.strftime("%a, %d %b %Y %H:%M:%S GMT")},
+        )
+
+    connector = GreenhouseConnector(
+        transport=httpx.MockTransport(handler),
+        max_retries=3,
+        max_retry_delay=10,
+        sleep_func=sleeps.append,
+        clock_func=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc),
+    )
+    config = ConnectorSourceConfig(
+        ats_provider="greenhouse",
+        company_name="Stripe",
+        board_identifier="long-date",
+    )
+
+    with pytest.raises(ConnectorRateLimitError) as exc_info:
+        connector.fetch_postings(config)
+    assert attempts == 1
+    assert sleeps == []
+    assert exc_info.value.retry_after == 60.0
+    assert exc_info.value.retry_after_at == retry_at
+
+
+def test_greenhouse_http_429_http_date_already_past_to_app_still_defers():
+    attempts = 0
+    sleeps = []
+    true_now = datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    retry_at = true_now + timedelta(seconds=60)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": retry_at.strftime("%a, %d %b %Y %H:%M:%S GMT")},
+        )
+
+    connector = GreenhouseConnector(
+        transport=httpx.MockTransport(handler),
+        max_retries=3,
+        max_retry_delay=40,
+        sleep_func=sleeps.append,
+        # The application clock is ahead of the provider/reference clock and
+        # believes the deadline has passed. Preserve the absolute deadline.
+        clock_func=lambda: true_now + timedelta(seconds=120),
+    )
+    config = ConnectorSourceConfig(
+        ats_provider="greenhouse",
+        company_name="Stripe",
+        board_identifier="past-to-app-date",
+    )
+
+    with pytest.raises(ConnectorRateLimitError) as exc_info:
+        connector.fetch_postings(config)
+
+    assert attempts == 1
+    assert sleeps == []
+    assert exc_info.value.retry_after == 0.0
+    assert exc_info.value.retry_after_at == retry_at
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("0", 0.0),
+        ("00012", 12.0),
+        (" \t12\t ", 12.0),
+    ],
+)
+def test_greenhouse_retry_after_accepts_ascii_delta_seconds(header, expected):
+    connector = GreenhouseConnector(clock_func=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert connector._parse_retry_after(header) == expected
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "",
+        " ",
+        "+1",
+        "-1",
+        "1.5",
+        "1e2",
+        "١٢",
+        "１２",
+        "\n12",
+        "12\n",
+        "\u00a012",
+        "9" * 400,
+        "253402300800",
+    ],
+)
+def test_greenhouse_retry_after_rejects_non_delta_and_non_http_date_values(header):
+    connector = GreenhouseConnector(clock_func=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert connector._parse_retry_after(header) is None
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Wed, 01 Jan 2025 00:00:10 GMT",
+        "Wednesday, 01-Jan-25 00:00:10 GMT",
+        "Wed Jan  1 00:00:10 2025",
+    ],
+)
+def test_greenhouse_retry_after_accepts_http_date_formats(header):
+    connector = GreenhouseConnector(clock_func=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert connector._parse_retry_after(header) == 10.0
+
+
+def test_greenhouse_retry_after_date_retains_absolute_deadline():
+    connector = GreenhouseConnector(
+        clock_func=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)
+    )
+    parsed = connector._parse_retry_after_value(
+        "Wed, 01 Jan 2025 00:00:10 GMT"
+    )
+    assert parsed is not None
+    assert parsed.delay_seconds == 10.0
+    assert parsed.not_before_at == datetime(
+        2025, 1, 1, 0, 0, 10, tzinfo=timezone.utc
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Thu, 01 Jan 2025 00:00:10 GMT",
+        "Wed, 32 Jan 2025 00:00:10 GMT",
+        "Wed, 01 Jan 2025 00:00:10 +0000",
+        "Wed, 01 Jan 2025 00:00:10 UTC",
+        "Wednesday, 01-Jan-25 00:00:10 PST",
+        "Wed Jan  1 00:00:10 2025 GMT",
+        "Wed, 01 Jan 2025 00:00:10 GMT extra",
+    ],
+)
+def test_greenhouse_retry_after_rejects_invalid_http_dates(header):
+    connector = GreenhouseConnector(clock_func=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert connector._parse_retry_after(header) is None
+
+
+def test_greenhouse_retry_after_past_http_date_is_zero():
+    connector = GreenhouseConnector(clock_func=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert connector._parse_retry_after("Tue, 31 Dec 2024 23:59:59 GMT") == 0.0
+    parsed = connector._parse_retry_after_value(
+        "Tue, 31 Dec 2024 23:59:59 GMT"
+    )
+    assert parsed is not None and parsed.delay_seconds == 0.0
 
 
 def test_greenhouse_http_5xx_exhausted_retries():

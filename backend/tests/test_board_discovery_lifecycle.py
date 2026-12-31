@@ -8,7 +8,7 @@ import time
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.models.job import (
@@ -23,6 +23,7 @@ from app.services.board_discovery_service import (
 )
 from app.services.connectors.base import (
     BaseConnector,
+    ConnectorRateLimitError,
     ConnectorSourceConfig,
     RawJobPosting,
 )
@@ -33,6 +34,7 @@ from app.services.job_ingestion_service import (
     SourceInactiveError,
 )
 from app.services.job_normalizer import JobNormalizer
+from app.services.discovery_schedule_policy import DiscoverySchedulePolicy
 from app.services.source_execution_lease_service import (
     AcquireLeaseOutcome,
     LeaseGrant,
@@ -43,6 +45,12 @@ from app.services.source_execution_lease_service import (
     SourceLeaseValidationError,
     TerminalFailureReason,
 )
+
+
+def _as_utc(value):
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 from app.services.source_lease_heartbeat import SourceLeaseHeartbeat
 
 
@@ -177,6 +185,9 @@ class _StubLeaseService:
     def acquire(self, source_id):
         return self._outcomes[source_id]
 
+    def acquire_manual(self, source_id):
+        return self.acquire(source_id)
+
     def renew(self, grant):
         return RenewOutcome(status="renewed", grant=grant)
 
@@ -242,6 +253,166 @@ def test_acquisition_outcomes_and_skipped_counters(db_session, session_factory):
     assert stub.released == []
     assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
     assert _alive_heartbeat_names() == []
+
+
+def test_success_partial_and_retry_after_outcomes_update_recurring_schedule(
+    db_session, session_factory
+):
+    policy = DiscoverySchedulePolicy(
+        success_interval_seconds=600,
+        provider_success_intervals={"greenhouse": 900},
+        minimum_interval_seconds=60,
+        maximum_interval_seconds=3600,
+        retry_base_seconds=10,
+        retry_max_seconds=30,
+    )
+
+    completed_source = _seed_source(db_session, board_identifier="schedule-empty")
+    completed_source.schedule_failure_count = 3
+    db_session.commit()
+    board, _ingestion, _lease = _make_services(
+        session_factory,
+        _FakeConnector(postings=[]),
+        schedule_policy=policy,
+    )
+    completed = board.discover_source(completed_source.id)
+    assert completed.status == "completed"
+    db_session.expire_all()
+    completed_row = db_session.get(JobSource, completed_source.id)
+    assert completed_row.schedule_failure_count == 0
+    completed_now = _as_utc(
+        db_session.execute(select(func.current_timestamp())).scalar_one()
+    )
+    completed_deadline = _as_utc(completed_row.next_discovery_at)
+    assert 899 <= (completed_deadline - completed_now).total_seconds() <= 901
+
+    partial_source = _seed_source(db_session, board_identifier="schedule-partial")
+    partial_source.schedule_failure_count = 2
+    db_session.commit()
+    postings = [_posting(11), _posting(12)]
+    board, ingestion, _lease = _make_services(
+        session_factory,
+        _FakeConnector(postings=postings),
+        schedule_policy=policy,
+    )
+    persist = ingestion.persist_discovered_posting
+    calls = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated persistence failure")
+        return persist(*args, **kwargs)
+
+    ingestion.persist_discovered_posting = fail_second
+    partial = board.discover_source(partial_source.id)
+    assert partial.status == "partial"
+    db_session.expire_all()
+    partial_row = db_session.get(JobSource, partial_source.id)
+    assert partial_row.schedule_failure_count == 0
+    partial_now = _as_utc(
+        db_session.execute(select(func.current_timestamp())).scalar_one()
+    )
+    partial_deadline = _as_utc(partial_row.next_discovery_at)
+    assert 899 <= (partial_deadline - partial_now).total_seconds() <= 901
+
+    failed_source = _seed_source(db_session, board_identifier="schedule-429")
+    failed_source.schedule_failure_count = 0
+    db_session.commit()
+
+    def rate_limited(_config):
+        raise ConnectorRateLimitError(
+            "Rate limit exceeded (HTTP 429).",
+            retry_after=120,
+        )
+
+    board, _ingestion, _lease = _make_services(
+        session_factory,
+        _FakeConnector(fetch_fn=rate_limited),
+        schedule_policy=policy,
+    )
+    failed = board.discover_source(failed_source.id)
+    assert failed.status == "failed"
+    db_session.expire_all()
+    failed_row = db_session.get(JobSource, failed_source.id)
+    assert failed_row.schedule_failure_count == 1
+    failed_now = _as_utc(
+        db_session.execute(select(func.current_timestamp())).scalar_one()
+    )
+    failed_deadline = _as_utc(failed_row.next_discovery_at)
+    assert 119 <= (failed_deadline - failed_now).total_seconds() <= 121
+
+
+def test_extreme_success_interval_caps_next_discovery_at_at_max_utc(
+    db_session, session_factory
+):
+    max_delay = 253_402_300_799
+    policy = DiscoverySchedulePolicy(
+        success_interval_seconds=max_delay,
+        provider_success_intervals={},
+        minimum_interval_seconds=60,
+        maximum_interval_seconds=max_delay,
+        retry_base_seconds=60,
+        retry_max_seconds=60,
+    )
+    source = _seed_source(db_session, board_identifier="schedule-max-success")
+    source.schedule_failure_count = 4
+    db_session.commit()
+    board, _ingestion, _lease = _make_services(
+        session_factory,
+        _FakeConnector(postings=[]),
+        schedule_policy=policy,
+    )
+
+    result = board.discover_source(source.id)
+
+    assert result.status == "completed"
+    db_session.expire_all()
+    row = db_session.get(JobSource, source.id)
+    assert row.schedule_failure_count == 0
+    assert _as_utc(row.next_discovery_at) == datetime.max.replace(
+        tzinfo=timezone.utc
+    )
+
+
+def test_extreme_retry_after_caps_next_discovery_at_and_updates_failure_count(
+    db_session, session_factory
+):
+    max_delay = 253_402_300_799
+    policy = DiscoverySchedulePolicy(
+        success_interval_seconds=600,
+        provider_success_intervals={},
+        minimum_interval_seconds=60,
+        maximum_interval_seconds=3600,
+        retry_base_seconds=10,
+        retry_max_seconds=30,
+    )
+    source = _seed_source(db_session, board_identifier="schedule-max-retry")
+    source.schedule_failure_count = 2
+    db_session.commit()
+
+    def rate_limited(_config):
+        raise ConnectorRateLimitError(
+            "Rate limit exceeded (HTTP 429).",
+            retry_after=max_delay,
+        )
+
+    board, _ingestion, _lease = _make_services(
+        session_factory,
+        _FakeConnector(fetch_fn=rate_limited),
+        schedule_policy=policy,
+    )
+
+    result = board.discover_source(source.id)
+
+    assert result.status == "failed"
+    db_session.expire_all()
+    row = db_session.get(JobSource, source.id)
+    assert row.schedule_failure_count == 3
+    assert _as_utc(row.next_discovery_at) == datetime.max.replace(
+        tzinfo=timezone.utc
+    )
 
 
 def test_mixed_skipped_and_completed_sources_counter_invariant(db_session, session_factory):
@@ -478,6 +649,8 @@ def test_validation_failure_at_finalization_uses_run_only_fallback(
 ):
     source = _seed_source(db_session)
     db_session.commit()
+    db_session.refresh(source)
+    original_deadline = _as_utc(source.next_discovery_at)
     board, _ingestion, lease_service = _make_services(
         session_factory,
         _FakeConnector(postings=[]),
@@ -493,14 +666,13 @@ def test_validation_failure_at_finalization_uses_run_only_fallback(
     result = summary.results[0]
     assert result.status == "failed"
     assert result.error == "ValidationFailed"
-    assert result.cleanup_error is None
+    assert result.cleanup_error == "RunOnlyFallbackSkipped"
     db_session.expire_all()
     run = db_session.execute(select(DiscoveryRun)).scalar_one()
-    assert run.status == "failed"
-    assert run.error_message == "ValidationFailed"
-    assert run.execution_metadata["terminal_failure"] == "ValidationFailed"
+    assert run.status == "running"
     refreshed = db_session.get(JobSource, source.id)
-    assert refreshed.last_checked_at is None
+    assert _as_utc(refreshed.next_discovery_at) == original_deadline
+    assert refreshed.schedule_failure_count == 0
     assert refreshed.last_success_at is None
     assert refreshed.failure_count == 0
     lease = db_session.get(SourceExecutionLease, source.id)
@@ -513,6 +685,8 @@ def test_lease_loss_at_finalization_uses_run_only_fallback_and_release_cleanup(
 ):
     source = _seed_source(db_session)
     db_session.commit()
+    db_session.refresh(source)
+    original_deadline = _as_utc(source.next_discovery_at)
 
     def fetch_fn(_config):
         now = datetime.now(timezone.utc)
@@ -537,14 +711,13 @@ def test_lease_loss_at_finalization_uses_run_only_fallback_and_release_cleanup(
     result = summary.results[0]
     assert result.status == "failed"
     assert result.error == "LeaseLost"
-    assert result.cleanup_error == "LeaseReleaseLost"
+    assert result.cleanup_error == "RunOnlyFallbackSkipped; LeaseReleaseLost"
     db_session.expire_all()
     run = db_session.execute(select(DiscoveryRun)).scalar_one()
-    assert run.status == "failed"
-    assert run.error_message == "LeaseLost"
-    assert run.execution_metadata["terminal_failure"] == "LeaseLost"
+    assert run.status == "running"
     refreshed = db_session.get(JobSource, source.id)
-    assert refreshed.last_checked_at is None
+    assert _as_utc(refreshed.next_discovery_at) == original_deadline
+    assert refreshed.schedule_failure_count == 0
     assert refreshed.last_success_at is None
     assert refreshed.failure_count == 0
     lease = db_session.get(SourceExecutionLease, source.id)
@@ -571,7 +744,7 @@ def test_identity_change_between_selection_and_acquire_skips_fetch_and_health(
             session.close()
         return real_acquire(source_id)
 
-    lease_service.acquire = acquire_after_identity_change
+    lease_service.acquire_manual = acquire_after_identity_change
 
     summary = board.discover_active_sources()
 
@@ -1157,6 +1330,8 @@ def test_single_source_lease_loss_during_finalization_uses_run_only_fallback(
     source = _seed_source(db_session)
     source_id = source.id
     db_session.commit()
+    db_session.refresh(source)
+    original_deadline = _as_utc(source.next_discovery_at)
 
     def fetch_fn(_config):
         now = datetime.now(timezone.utc)
@@ -1180,18 +1355,17 @@ def test_single_source_lease_loss_during_finalization_uses_run_only_fallback(
 
     assert result.status == "failed"
     assert result.error == "LeaseLost"
-    assert result.cleanup_error == "LeaseReleaseLost"
+    assert result.cleanup_error == "RunOnlyFallbackSkipped; LeaseReleaseLost"
     assert result.run_id is not None
 
     db_session.expire_all()
     run = db_session.get(DiscoveryRun, result.run_id)
     assert run is not None
     assert run.source_id == source_id
-    assert run.status == "failed"
-    assert run.error_message == "LeaseLost"
-    assert run.execution_metadata["terminal_failure"] == "LeaseLost"
+    assert run.status == "running"
     refreshed = db_session.get(JobSource, source_id)
-    assert refreshed.last_checked_at is None
+    assert _as_utc(refreshed.next_discovery_at) == original_deadline
+    assert refreshed.schedule_failure_count == 0
     assert refreshed.last_success_at is None
     assert refreshed.failure_count == 0
     lease = db_session.get(SourceExecutionLease, source_id)
@@ -1231,7 +1405,7 @@ def test_single_source_removed_or_deactivated_after_load_skips_without_run(
             session.close()
         return real_acquire(requested_id)
 
-    lease_service.acquire = acquire_after_state_change
+    lease_service.acquire_manual = acquire_after_state_change
 
     result = board.discover_source(source_id)
 

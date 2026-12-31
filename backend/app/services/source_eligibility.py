@@ -3,8 +3,8 @@
 This module is the single source of truth for the board-discovery snapshot
 normalization used by preview, batch selection, and dispatch.  The SQL
 predicates mirror the Python predicate so the dispatcher can prefilter
-inactive, non-discoverable, whitespace-only, and currently claimed sources
-before ordering, limiting, and locking candidates.
+inactive, non-discoverable, whitespace-only, not-yet-due, claimed, actively
+leased, and running sources before ordering, limiting, and locking candidates.
 
 Python ``str.strip()`` removes every Unicode whitespace/control character for
 which ``str.isspace()`` is true.  PostgreSQL's default ``TRIM``/``BTRIM`` only
@@ -26,14 +26,22 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, or_, select
 
-from app.models.job import JobSource, SourceDispatchClaim
+from app.models.job import (
+    DiscoveryRun,
+    JobSource,
+    SourceDispatchClaim,
+    SourceExecutionLease,
+)
 
 
 SOURCE_INACTIVE_REASON = "SourceInactive"
 SOURCE_NOT_DISCOVERABLE_REASON = "SourceNotDiscoverable"
 DISPATCH_CLAIMED_REASON = "DispatchClaimed"
+SOURCE_NOT_DUE_REASON = "SourceNotDue"
+SOURCE_LEASED_REASON = "SourceLeased"
+SOURCE_RUN_ACTIVE_REASON = "DiscoveryRunActive"
 DEFAULT_API_REGION = "global"
 
 # Every character for which Python's str.isspace() returns True.  Keeping this
@@ -142,6 +150,8 @@ def dispatch_eligibility_reason(
     claim_state: Optional[str] = None,
     claim_authorization_expires_at: Optional[datetime] = None,
     db_now: Optional[datetime] = None,
+    has_live_lease: bool = False,
+    has_running_run: bool = False,
 ) -> tuple[bool, Optional[str]]:
     """Return dispatch eligibility and reason for a snapshot/read view.
 
@@ -153,12 +163,22 @@ def dispatch_eligibility_reason(
     if not eligible:
         return False, reason
     if (
+        row.next_discovery_at is None
+        or db_now is None
+        or row.next_discovery_at > db_now
+    ):
+        return False, SOURCE_NOT_DUE_REASON
+    if (
         claim_state == "active"
         and claim_authorization_expires_at is not None
         and db_now is not None
         and claim_authorization_expires_at > db_now
     ):
         return False, DISPATCH_CLAIMED_REASON
+    if has_live_lease:
+        return False, SOURCE_LEASED_REASON
+    if has_running_run:
+        return False, SOURCE_RUN_ACTIVE_REASON
     return True, None
 
 
@@ -217,8 +237,22 @@ def sql_dispatch_eligible_predicate(
 ):
     return and_(
         JobSource.is_active.is_(True),
+        JobSource.next_discovery_at.is_not(None),
+        JobSource.next_discovery_at <= now_expr,
         sql_source_discoverable_predicate(dialect=dialect),
         sql_claim_available_predicate(claim_model, now_expr=now_expr),
+        ~select(SourceExecutionLease.source_id)
+        .where(
+            SourceExecutionLease.source_id == JobSource.id,
+            SourceExecutionLease.lease_expires_at > now_expr,
+        )
+        .exists(),
+        ~select(DiscoveryRun.id)
+        .where(
+            DiscoveryRun.source_id == JobSource.id,
+            DiscoveryRun.status == "running",
+        )
+        .exists(),
     )
 
 

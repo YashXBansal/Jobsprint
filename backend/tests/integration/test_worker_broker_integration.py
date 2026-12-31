@@ -886,15 +886,18 @@ def _make_isolated_publisher(config: IntegrationTestConfig, queue_name: str) -> 
     return CeleryDispatchPublisher(celery_app, queue_name=queue_name)
 
 
-def _old_schema_database_url(
+def _readiness_old_schema_database_url(
     config: IntegrationTestConfig,
+    *,
+    env_var: str,
+    expected_database: str,
+    label: str,
 ) -> str:
-    raw = os.getenv("JOBSPRINT_TEST_OLD_SCHEMA_DATABASE_URL", "").strip()
+    raw = os.getenv(env_var, "").strip()
     if not raw:
         pytest.fail(
-            "JOBSPRINT_TEST_OLD_SCHEMA_DATABASE_URL is required for the "
-            "read-only pre-0008 readiness case; provision an isolated "
-            "pre-migrated jobsprint_test_pre_0008 database.",
+            f"{env_var} is required for the read-only {label} readiness case; "
+            f"provision an isolated pre-migrated {expected_database} database.",
             pytrace=False,
         )
     try:
@@ -902,7 +905,7 @@ def _old_schema_database_url(
         current = make_url(config.database_url)
     except Exception:
         pytest.fail(
-            "JOBSPRINT_TEST_OLD_SCHEMA_DATABASE_URL is not a valid SQLAlchemy URL.",
+            f"{env_var} is not a valid SQLAlchemy URL.",
             pytrace=False,
         )
     if parsed.drivername not in {
@@ -912,21 +915,43 @@ def _old_schema_database_url(
         "postgresql+pg8000",
     }:
         pytest.fail(
-            "The old-schema readiness target must use a synchronous PostgreSQL driver.",
+            f"The {label} readiness target must use a synchronous PostgreSQL driver.",
             pytrace=False,
         )
-    if parsed.database != "jobsprint_test_pre_0008":
+    if parsed.database != expected_database:
         pytest.fail(
-            "The old-schema readiness target must be the isolated "
-            "'jobsprint_test_pre_0008' database.",
+            f"The {label} readiness target must be the isolated "
+            f"'{expected_database}' database.",
             pytrace=False,
         )
     if parsed.host == current.host and parsed.port == current.port and parsed.database == current.database:
         pytest.fail(
-            "The old-schema readiness target must be separate from jobsprint_test.",
+            f"The {label} readiness target must be separate from jobsprint_test.",
             pytrace=False,
         )
     return raw
+
+
+def _old_schema_database_url(
+    config: IntegrationTestConfig,
+) -> str:
+    return _readiness_old_schema_database_url(
+        config,
+        env_var="JOBSPRINT_TEST_OLD_SCHEMA_DATABASE_URL",
+        expected_database="jobsprint_test_pre_0008",
+        label="old-schema",
+    )
+
+
+def _pre_0009_database_url(
+    config: IntegrationTestConfig,
+) -> str:
+    return _readiness_old_schema_database_url(
+        config,
+        env_var="JOBSPRINT_TEST_PRE_0009_DATABASE_URL",
+        expected_database="jobsprint_test_pre_0009",
+        label="pre-0009",
+    )
 
 
 def _readiness_startup_command(queue_name: str) -> tuple[str, ...]:
@@ -1219,7 +1244,7 @@ def test_acknowledgement_loss_expires_and_reclaims_claim(
         old_claim.reservation_expires_at - old_claim.claimed_at
     ).total_seconds() <= 10.1
     assert 0 < (
-        old_claim.authorization_expires_at - old_claim.claimed_at
+        old_claim.authorization_expires_at - old_claim.published_at
     ).total_seconds() <= 30.1
     assert 0 < _ACK_LOCK_TIMEOUT_MS < _ACK_STATEMENT_TIMEOUT_MS <= 22000
     ack_worker_env = dict(short_ttl_env)
@@ -1775,37 +1800,42 @@ def test_readiness_failure_does_not_start_worker_or_consume_queued_task(
     assert unreachable_claim.consumed_at is None
     assert _run_snapshots(pg, source_id) == []
 
-    old_schema_url = _old_schema_database_url(integration_test_config)
-    older_code, older_output = _run_readiness_gated_worker(
-        integration_test_config,
-        integration_queue_name,
-        old_schema_url,
-        worker_lifecycle,
-        pg,
-        integration_redis_fixture,
-        source_id,
-        wait_until,
-    )
-    _assert_readiness_stopped_startup(
-        older_code,
-        older_output,
-        "Pre-0008 PostgreSQL",
-    )
-    assert "older than revision 0008" in older_output.lower()
-    assert all(not handle.is_running() for handle in worker_lifecycle.handles)
-    assert integration_redis_fixture.queue_depth() == 1
-    assert _run_snapshots(pg, source_id) == []
-    final_claim = _claim_snapshot(pg, source_id)
-    assert final_claim is not None
-    assert final_claim.state == "active"
-    assert final_claim.consumed_at is None
+    old_schema_outputs = [unreachable_output]
+    for label, old_schema_url in (
+        ("Pre-0008 PostgreSQL (revision 0007)", _old_schema_database_url(integration_test_config)),
+        ("Pre-0009 PostgreSQL (revision 0008)", _pre_0009_database_url(integration_test_config)),
+    ):
+        old_schema_code, old_schema_output = _run_readiness_gated_worker(
+            integration_test_config,
+            integration_queue_name,
+            old_schema_url,
+            worker_lifecycle,
+            pg,
+            integration_redis_fixture,
+            source_id,
+            wait_until,
+        )
+        _assert_readiness_stopped_startup(
+            old_schema_code,
+            old_schema_output,
+            label,
+        )
+        assert "older than revision 0009" in old_schema_output.lower()
+        assert all(not handle.is_running() for handle in worker_lifecycle.handles)
+        assert integration_redis_fixture.queue_depth() == 1
+        assert _run_snapshots(pg, source_id) == []
+        final_claim = _claim_snapshot(pg, source_id)
+        assert final_claim is not None
+        assert final_claim.state == "active"
+        assert final_claim.consumed_at is None
+        old_schema_outputs.append(old_schema_output)
     _assert_secret_absent(
         claim.claim_token,
-        unreachable_output + older_output,
+        "".join(old_schema_outputs),
         "Readiness failure output",
     )
     _assert_sanitized_text(
-        unreachable_output + older_output,
+        "".join(old_schema_outputs),
         "Readiness failure output",
     )
 

@@ -173,11 +173,11 @@ def _alive_heartbeat_names() -> list[str]:
 def _track_grant_calls(lease_service):
     acquired: list[LeaseGrant] = []
     released: list[LeaseGrant] = []
-    real_acquire = lease_service.acquire
+    real_acquire_manual = lease_service.acquire_manual
     real_release = lease_service.release
 
-    def recording_acquire(source_id):
-        outcome = real_acquire(source_id)
+    def recording_acquire_manual(source_id):
+        outcome = real_acquire_manual(source_id)
         if outcome.grant is not None:
             acquired.append(outcome.grant)
         return outcome
@@ -186,7 +186,7 @@ def _track_grant_calls(lease_service):
         released.append(grant)
         return real_release(grant)
 
-    lease_service.acquire = recording_acquire
+    lease_service.acquire_manual = recording_acquire_manual
     lease_service.release = recording_release
     return acquired, released
 
@@ -228,7 +228,7 @@ def test_interrupt_during_acquire_publishes_safe_disposition_with_unknown_outcom
     def interrupt_acquire(_source_id):
         raise original
 
-    lease_service.acquire = interrupt_acquire
+    lease_service.acquire_manual = interrupt_acquire
 
     with pytest.raises(base_exception_type) as exc_info:
         board.discover_source(source_id)
@@ -263,15 +263,15 @@ def test_interrupt_after_acquire_commit_before_return_records_unknown(
         session_factory, _FakeConnector()
     )
     original = base_exception_type("post-acquire-commit interrupt")
-    real_acquire = lease_service.acquire
+    real_acquire_manual = lease_service.acquire_manual
 
-    def acquire_then_interrupt(target_source_id):
-        outcome = real_acquire(target_source_id)
+    def acquire_manual_then_interrupt(target_source_id):
+        outcome = real_acquire_manual(target_source_id)
         assert outcome.status == "acquired"
         assert outcome.grant is not None
         raise original
 
-    lease_service.acquire = acquire_then_interrupt
+    lease_service.acquire_manual = acquire_manual_then_interrupt
 
     with pytest.raises(base_exception_type) as exc_info:
         board.discover_source(source_id)

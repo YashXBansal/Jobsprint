@@ -180,7 +180,7 @@ def _track_grant_calls(lease_service):
         released.append(grant)
         return real_release(grant)
 
-    lease_service.acquire = recording_acquire
+    lease_service.acquire_manual = recording_acquire
     lease_service.release = recording_release
     return acquired, released
 
@@ -352,13 +352,13 @@ def test_base_exception_after_acquire_commit_before_grant_return_relies_on_ttl(
     acquired, released = _track_grant_calls(lease_service)
     stop_join_calls = _track_stop_and_join(monkeypatch)
     original = base_exception_type("acquire committed but no grant returned")
-    recording_acquire = lease_service.acquire
+    recording_acquire = lease_service.acquire_manual
 
     def acquire_then_interrupt(source_id_arg):
         recording_acquire(source_id_arg)
         raise original
 
-    lease_service.acquire = acquire_then_interrupt
+    lease_service.acquire_manual = acquire_then_interrupt
 
     with pytest.raises(base_exception_type) as exc_info:
         board.discover_source(source_id)
@@ -488,7 +488,7 @@ def test_base_exception_immediately_after_heartbeat_start_cleans_up(
         released.append(grant)
         return real_release(grant)
 
-    lease_service.acquire = recording_acquire
+    lease_service.acquire_manual = recording_acquire
     lease_service.release = checking_release
     stop_calls = []
     real_stop = SourceLeaseHeartbeat.stop
@@ -853,7 +853,7 @@ def test_base_exception_after_posting_commit_before_result_return_marks_counts_i
         released.append(grant)
         return real_release(grant)
 
-    lease_service.acquire = recording_acquire
+    lease_service.acquire_manual = recording_acquire
     lease_service.release = checking_release
     stop_join_calls = _track_stop_and_join(monkeypatch)
     run_only_calls = []
@@ -1158,7 +1158,7 @@ def test_base_exception_during_release_records_failure_without_retry_or_overwrit
         release_calls.append(grant)
         raise original
 
-    lease_service.acquire = recording_acquire
+    lease_service.acquire_manual = recording_acquire
     lease_service.release = interrupt_release
 
     with pytest.raises(base_exception_type) as exc_info:
@@ -1189,7 +1189,7 @@ def test_base_exception_during_release_records_failure_without_retry_or_overwrit
     "cleanup_failure_mode", ["raises_base_exception", "returns_failed_token"]
 )
 def test_cleanup_terminalization_failure_keeps_primary_exception_and_reports_cleanup_failure(
-    db_session, session_factory, monkeypatch, caplog, cleanup_failure_mode
+    db_session, session_factory, monkeypatch, cleanup_failure_mode
 ):
     source = _seed_source(db_session)
     source_id = source.id
@@ -1214,13 +1214,21 @@ def test_cleanup_terminalization_failure_keeps_primary_exception_and_reports_cle
 
     board._finalize_run_only = failing_terminalization
 
-    with caplog.at_level("WARNING"):
-        with pytest.raises(KeyboardInterrupt) as exc_info:
-            board.discover_source(source_id)
+    service_logger = board_discovery_module.logger
+    warning_messages = []
+    original_warning = service_logger.warning
+
+    def capture_warning(message, *args, **kwargs):
+        warning_messages.append(message % args if args else message)
+        return original_warning(message, *args, **kwargs)
+
+    monkeypatch.setattr(service_logger, "warning", capture_warning)
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        board.discover_source(source_id)
 
     assert exc_info.value is primary
     assert cleanup_calls["count"] == 1
-    assert "RunOnlyFallbackFailed" in caplog.text
+    assert any("RunOnlyFallbackFailed" in message for message in warning_messages)
     assert len(stop_join_calls) == 1
     assert _alive_heartbeat_names() == []
     assert released == acquired
@@ -1265,7 +1273,7 @@ def test_base_exception_cleanup_release_failure_preserves_primary_and_never_leak
             raise RuntimeError("release cleanup exploded")
         return ReleaseOutcome(status="release_failed", error="ReleaseFailed")
 
-    lease_service.acquire = recording_acquire
+    lease_service.acquire_manual = recording_acquire
     lease_service.release = failing_release
 
     with caplog.at_level("WARNING"):

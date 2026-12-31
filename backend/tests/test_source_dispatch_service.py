@@ -28,6 +28,7 @@ from app.models.job import (
     DiscoveryRun,
     JobSource,
     SourceDispatchClaim,
+    SourceExecutionLease,
 )
 from app.services import source_dispatch_service as dispatch_module
 from app.services.source_dispatch_service import (
@@ -45,6 +46,8 @@ from app.services.source_eligibility import (
     sql_dispatch_eligible_predicate,
     sql_source_discoverable_predicate,
 )
+from app.services.source_execution_lease_service import SourceExecutionLeaseService
+from app.services.source_registry import SourceRegistryService
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -93,6 +96,7 @@ def _seed_source(
     company="Acme Corp",
     is_active=True,
     eligible_at=None,
+    next_discovery_at=None,
     careers_url=None,
 ) -> JobSource:
     source = JobSource(
@@ -105,7 +109,10 @@ def _seed_source(
         failure_count=0,
         dispatch_eligible_at=eligible_at
         or datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc),
+
     )
+    if next_discovery_at is not None:
+        source.next_discovery_at = next_discovery_at
     if source_id is not None:
         source.id = source_id
     db_session.add(source)
@@ -268,6 +275,54 @@ def test_claim_order_uses_eligibility_then_uuid_tiebreak(db_session, session_fac
     assert second is not None and second.source_id == high
     assert third is not None and third.source_id == later
     assert svc.claim_next().status == "none"
+
+
+def test_due_aware_dispatch_leaves_future_sources_unclaimed(db_session, session_factory):
+    source = _seed_source(
+        db_session,
+        board="not-yet-due",
+        next_discovery_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    outcome = _service(session_factory).claim_next()
+
+    assert outcome.status == "none"
+    assert db_session.get(SourceDispatchClaim, source.id) is None
+
+
+@pytest.mark.parametrize("blocker", ["live_lease", "running_run"])
+def test_due_aware_dispatch_excludes_active_execution_state(
+    db_session, session_factory, blocker
+):
+    source = _seed_source(db_session, board=f"blocked-{blocker}")
+    now = datetime.now(timezone.utc)
+    if blocker == "live_lease":
+        db_session.add(
+            SourceExecutionLease(
+                source_id=source.id,
+                worker_id="active-worker",
+                lease_token="active-lease-token",
+                lease_expires_at=now + timedelta(minutes=5),
+                heartbeat_at=now,
+                fencing_version=1,
+            )
+        )
+    else:
+        db_session.add(
+            DiscoveryRun(
+                batch_id=uuid.uuid4(),
+                source_id=source.id,
+                status="running",
+                started_at=now,
+                execution_metadata={"fencing_version": 1},
+            )
+        )
+    db_session.commit()
+
+    outcome = _service(session_factory).claim_next()
+
+    assert outcome.status == "none"
+    assert db_session.get(SourceDispatchClaim, source.id) is None
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +623,47 @@ def test_preview_dispatch_reason_codes_and_read_only(db_session, session_factory
     claims = db_session.execute(select(SourceDispatchClaim)).scalars().all()
     assert len(claims) == 1
     assert db_session.execute(select(DiscoveryRun)).scalars().all() == []
+
+
+def test_due_sources_are_ordered_before_rotation_in_preview_and_claim(
+    db_session, session_factory
+):
+    oldest_due = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    later_due = oldest_due + timedelta(hours=1)
+    oldest_rotation = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    newer_rotation = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    due_late_rotation = _seed_source(
+        db_session,
+        board="due-late-rotation",
+        eligible_at=newer_rotation,
+        next_discovery_at=oldest_due,
+    )
+    due_early_rotation = _seed_source(
+        db_session,
+        board="due-early-rotation",
+        eligible_at=oldest_rotation,
+        next_discovery_at=oldest_due,
+    )
+    later_due_early_rotation = _seed_source(
+        db_session,
+        board="later-due-early-rotation",
+        eligible_at=oldest_rotation - timedelta(days=1),
+        next_discovery_at=later_due,
+    )
+    service = _service(session_factory)
+
+    preview = service.preview_dispatch(limit=3)
+    assert [item.source_id for item in preview.results] == [
+        due_early_rotation.id,
+        due_late_rotation.id,
+        later_due_early_rotation.id,
+    ]
+
+    claimed = service.claim_next()
+    assert claimed.status == "claimed"
+    assert claimed.claim is not None
+    assert claimed.claim.source_id == due_early_rotation.id
 
 
 @pytest.mark.parametrize(
@@ -977,6 +1073,134 @@ def test_pg_concurrent_dispatchers_claim_distinct_sources(
         claimed_ids.add(retry.claim.source_id)
     assert claimed_ids <= source_ids
     assert len(claimed_ids) == 2
+
+
+@pytest.mark.pg
+def test_pg_manual_admission_races_due_aware_dispatch(pg_test_session_factory):
+    source_id = _pg_seed(pg_test_session_factory, board="manual-dispatch-race")
+    manual_service = SourceExecutionLeaseService(
+        pg_test_session_factory,
+        worker_id="manual-race-worker",
+        lease_ttl_seconds=300,
+    )
+    manual_outcome, dispatch_outcome = _run_concurrent(
+        lambda: manual_service.acquire_manual(source_id),
+        lambda: _pg_service(pg_test_session_factory).claim_next(),
+    )
+
+    if manual_outcome.status == "acquired":
+        assert manual_outcome.grant is not None
+        assert dispatch_outcome.status == "none"
+        manual_service.release(manual_outcome.grant)
+    else:
+        assert manual_outcome.status == "already_leased"
+        assert dispatch_outcome.status == "claimed"
+        assert dispatch_outcome.claim is not None
+        assert dispatch_outcome.claim.source_id == source_id
+
+
+@pytest.mark.pg
+@pytest.mark.parametrize(
+    ("initially_active", "reactivate", "expect_claim_after_commit"),
+    [(True, False, False), (False, True, True)],
+)
+def test_pg_source_activation_races_due_selection(
+    pg_test_session_factory,
+    initially_active,
+    reactivate,
+    expect_claim_after_commit,
+):
+    source_id = _pg_seed(pg_test_session_factory, board=f"activation-race-{initially_active}")
+    session = pg_test_session_factory()
+    try:
+        with session.begin():
+            source = session.get(JobSource, source_id)
+            source.is_active = initially_active
+            if not initially_active:
+                source.next_discovery_at = None
+    finally:
+        session.close()
+
+    holder = pg_test_session_factory()
+    selection_barrier = threading.Barrier(2)
+    selection_outcome = {}
+
+    def select_due_source():
+        selection_barrier.wait(timeout=10)
+        selection_outcome["outcome"] = _pg_service(
+            pg_test_session_factory
+        ).claim_next()
+
+    try:
+        holder.begin()
+        locked_source = holder.execute(
+            select(JobSource).where(JobSource.id == source_id).with_for_update()
+        ).scalar_one()
+        SourceRegistryService(holder).set_active(
+            "greenhouse",
+            "global",
+            locked_source.board_identifier,
+            not initially_active,
+        )
+        thread = threading.Thread(target=select_due_source)
+        thread.start()
+        selection_barrier.wait(timeout=10)
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert selection_outcome["outcome"].status == "none"
+        holder.commit()
+    finally:
+        if holder.in_transaction():
+            holder.rollback()
+        holder.close()
+
+    after_commit = _pg_service(pg_test_session_factory).claim_next()
+    if expect_claim_after_commit:
+        assert reactivate is True
+        assert after_commit.status == "claimed"
+        assert after_commit.claim is not None
+        assert after_commit.claim.source_id == source_id
+    else:
+        assert reactivate is False
+        assert after_commit.status == "none"
+
+
+@pytest.mark.pg
+def test_pg_active_lease_excludes_due_dispatch(pg_test_session_factory):
+    source_id = _pg_seed(pg_test_session_factory, board="active-lease-excludes")
+    lease_service = SourceExecutionLeaseService(
+        pg_test_session_factory,
+        worker_id="active-lease-exclusion-worker",
+        lease_ttl_seconds=300,
+    )
+    acquired = lease_service.acquire(source_id)
+    assert acquired.status == "acquired"
+    assert acquired.grant is not None
+    outcome = _pg_service(pg_test_session_factory).claim_next()
+    assert outcome.status == "none"
+    assert lease_service.release(acquired.grant).status == "released"
+
+
+@pytest.mark.pg
+def test_pg_running_run_excludes_due_dispatch(pg_test_session_factory):
+    source_id = _pg_seed(pg_test_session_factory, board="running-run-excludes")
+    session = pg_test_session_factory()
+    try:
+        with session.begin():
+            session.add(
+                DiscoveryRun(
+                    batch_id=uuid.uuid4(),
+                    source_id=source_id,
+                    status="running",
+                    started_at=datetime.now(timezone.utc),
+                    execution_metadata={"fencing_version": 1},
+                )
+            )
+    finally:
+        session.close()
+
+    outcome = _pg_service(pg_test_session_factory).claim_next()
+    assert outcome.status == "none"
 
 
 @pytest.mark.pg
@@ -1516,7 +1740,7 @@ def test_claim_next_retries_stale_candidate_without_overwriting_successor(
     real_tx = SourceDispatchService._claim_next_tx
     attempts = []
 
-    def wrapped(self, batch_id, *, excluded, after_key, after_id):
+    def wrapped(self, batch_id, *, excluded, after_due, after_key, after_id):
         attempts.append(True)
         if len(attempts) == 1:
             other = _service(session_factory, dispatcher_id="other-dispatcher")
@@ -1524,6 +1748,7 @@ def test_claim_next_retries_stale_candidate_without_overwriting_successor(
                 other,
                 batch_id,
                 excluded=excluded,
+                after_due=after_due,
                 after_key=after_key,
                 after_id=after_id,
             )
@@ -1535,6 +1760,7 @@ def test_claim_next_retries_stale_candidate_without_overwriting_successor(
             self,
             batch_id,
             excluded=excluded,
+            after_due=after_due,
             after_key=after_key,
             after_id=after_id,
         )
@@ -1563,7 +1789,7 @@ def test_claim_next_stale_retry_is_bounded(db_session, session_factory, monkeypa
     _seed_source(db_session)
     calls = []
 
-    def always_stale(self, batch_id, *, excluded, after_key, after_id):
+    def always_stale(self, batch_id, *, excluded, after_due, after_key, after_id):
         calls.append(True)
         raise _StaleCandidate()
 
@@ -1603,7 +1829,11 @@ def test_continuous_ingestion_does_not_starve_unserviced_sources(
 ):
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
     existing = _seed_source(
-        db_session, source_id=_test_uuid(41), board="existing", eligible_at=base
+        db_session,
+        source_id=_test_uuid(41),
+        board="existing",
+        eligible_at=base,
+        next_discovery_at=base,
     )
     arrivals = [
         _seed_source(
@@ -1611,6 +1841,7 @@ def test_continuous_ingestion_does_not_starve_unserviced_sources(
             source_id=_test_uuid(42 + index),
             board=f"arrival-{index}",
             eligible_at=base + timedelta(days=index + 1),
+            next_discovery_at=base,
         )
         for index in range(3)
     ]
@@ -1624,6 +1855,7 @@ def test_continuous_ingestion_does_not_starve_unserviced_sources(
                 source_id=_test_uuid(50 + turn),
                 board=f"late-arrival-{turn}",
                 eligible_at=base + timedelta(days=10 + turn),
+                next_discovery_at=base,
             )
         outcome = svc.claim_next()
         assert outcome.status == "claimed" and outcome.claim is not None

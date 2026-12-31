@@ -8,7 +8,7 @@ then comparing the run's persisted fencing generation with the lease row.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Callable, Literal, Optional
 import uuid
@@ -18,6 +18,7 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models.job import DiscoveryRun, JobSource, SourceExecutionLease
+from app.services.discovery_schedule_policy import DiscoverySchedulePolicy
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ _DEFAULT_STATEMENT_TIMEOUT_MS = 5_000
 _DEFAULT_LOCK_TIMEOUT_MS = 2_000
 
 _RECONCILED_ERROR = "ReconciledStaleRun"
+_MAX_UTC_DATETIME = datetime.max.replace(tzinfo=timezone.utc)
 
 ReconciliationDisposition = Literal["reconciled", "deferred", "skipped", "failed"]
 
@@ -146,6 +148,7 @@ class DiscoveryRunReconciliationService:
         *,
         statement_timeout_ms: int = _DEFAULT_STATEMENT_TIMEOUT_MS,
         lock_timeout_ms: int = _DEFAULT_LOCK_TIMEOUT_MS,
+        schedule_policy: Optional[DiscoverySchedulePolicy] = None,
     ) -> None:
         if not callable(session_factory):
             raise ValueError("session_factory must be callable.")
@@ -154,6 +157,9 @@ class DiscoveryRunReconciliationService:
         if type(lock_timeout_ms) is not int or lock_timeout_ms <= 0:
             raise ValueError("lock_timeout_ms must be a positive integer.")
         self._session_factory = session_factory
+        self._schedule_policy = (
+            schedule_policy or DiscoverySchedulePolicy.from_settings()
+        )
         self._statement_timeout_ms = statement_timeout_ms
         self._lock_timeout_ms = lock_timeout_ms
 
@@ -293,12 +299,13 @@ class DiscoveryRunReconciliationService:
 
                 # Preserve the global lock order used by lease acquire and
                 # fenced finalization: source first, then lease, then run.
-                source_id_row = session.execute(
-                    select(JobSource.id)
+                source = session.execute(
+                    select(JobSource)
                     .where(JobSource.id == source_id)
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 ).scalar_one_or_none()
-                if source_id_row is None:
+                if source is None:
                     return DiscoveryRunReconciliationItem(
                         run_id, source_id, "deferred", "source_missing"
                     )
@@ -366,14 +373,11 @@ class DiscoveryRunReconciliationService:
 
                 reason: Optional[str] = None
                 if run_fencing_version is None:
-                    # Legacy rows lack a generation. They may be reconciled
-                    # only when no valid owner exists. An active lease could
-                    # belong to this run or a successor, so defer.
-                    if lease_state == "active":
-                        return DiscoveryRunReconciliationItem(
-                            run_id, source_id, "deferred", "legacy_run_with_active_lease"
-                        )
-                    reason = "legacy_run_without_active_lease"
+                    # A missing generation cannot establish whether this run
+                    # belongs to an expired/released lease or was superseded.
+                    return DiscoveryRunReconciliationItem(
+                        run_id, source_id, "deferred", "run_fencing_version_missing"
+                    )
                 elif run_fencing_version > lease.fencing_version:
                     return DiscoveryRunReconciliationItem(
                         run_id,
@@ -424,6 +428,28 @@ class DiscoveryRunReconciliationService:
                     return DiscoveryRunReconciliationItem(
                         run_id, source_id, "skipped", "run_changed_before_update"
                     )
+
+                if (
+                    run_fencing_version is not None
+                    and run_fencing_version == lease.fencing_version
+                    and lease_state in {"expired", "released"}
+                ):
+                    schedule_outcome = self._schedule_policy.failure_outcome(
+                        int(source.schedule_failure_count or 0)
+                    )
+                    schedule_now = (
+                        db_now.replace(tzinfo=timezone.utc)
+                        if db_now.tzinfo is None
+                        else db_now.astimezone(timezone.utc)
+                    )
+                    try:
+                        next_discovery_at = schedule_now + timedelta(
+                            seconds=schedule_outcome.delay_seconds
+                        )
+                    except OverflowError:
+                        next_discovery_at = _MAX_UTC_DATETIME
+                    source.schedule_failure_count = schedule_outcome.failure_count
+                    source.next_discovery_at = next_discovery_at
 
                 return DiscoveryRunReconciliationItem(
                     run_id, source_id, "reconciled", reason

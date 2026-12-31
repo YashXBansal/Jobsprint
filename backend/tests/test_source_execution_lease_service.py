@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import threading
 import time as _time
 import uuid
@@ -12,7 +12,12 @@ from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
-from app.models.job import JobSource, SourceExecutionLease
+from app.models.job import (
+    DiscoveryRun,
+    JobSource,
+    SourceDispatchClaim,
+    SourceExecutionLease,
+)
 from app.services.source_execution_lease_service import (
     LeaseGrant,
     SourceExecutionLeaseService,
@@ -286,6 +291,60 @@ def test_acquire_first_creates_lease_sqlite_expiry_matches_persisted(db_session,
     ).scalar_one()
     assert row.fencing_version == 1
     assert _as_utc(outcome.grant.lease_expires_at) == _as_utc(row.lease_expires_at)
+
+
+def test_manual_admission_rejects_live_dispatch_claim(db_session, lease_service):
+    source = _seed_source(db_session, board="manual-claim")
+    now = datetime.now(timezone.utc)
+    db_session.add(
+        SourceDispatchClaim(
+            source_id=source.id,
+            state="active",
+            dispatcher_id="test-dispatcher",
+            claim_token="manual-block-token",
+            batch_id=uuid.uuid4(),
+            dispatch_version=1,
+            claimed_at=now,
+            reservation_expires_at=now + timedelta(seconds=60),
+            authorization_expires_at=now + timedelta(seconds=60),
+        )
+    )
+    db_session.commit()
+
+    outcome = lease_service.acquire_manual(source.id)
+
+    assert outcome.status == "already_leased"
+    assert db_session.get(SourceExecutionLease, source.id) is None
+
+
+def test_manual_admission_rejects_running_run(db_session, lease_service):
+    source = _seed_source(db_session, board="manual-run")
+    db_session.add(
+        DiscoveryRun(
+            batch_id=uuid.uuid4(),
+            source_id=source.id,
+            status="running",
+            started_at=datetime.now(timezone.utc),
+            execution_metadata={"fencing_version": 1},
+        )
+    )
+    db_session.commit()
+
+    outcome = lease_service.acquire_manual(source.id)
+
+    assert outcome.status == "already_leased"
+    assert db_session.get(SourceExecutionLease, source.id) is None
+
+
+def test_manual_admission_acquires_lease_when_source_is_clear(db_session, lease_service):
+    source = _seed_source(db_session, board="manual-clear")
+    db_session.commit()
+
+    outcome = lease_service.acquire_manual(source.id)
+
+    assert outcome.status == "acquired"
+    assert outcome.grant is not None
+    assert db_session.get(SourceExecutionLease, source.id).worker_id == lease_service.worker_id
 
 
 def test_acquire_unexpired_rejected(db_session, lease_service):
