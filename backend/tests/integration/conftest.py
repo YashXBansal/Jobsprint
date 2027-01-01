@@ -54,6 +54,7 @@ ACK_LOSS_SHORT_TTL_ENV = {
 _SCRUBBED_ENV_PREFIXES = (
     "DISCOVERY_DISPATCH_",
     "WORKER_READINESS_",
+    "WP4_FAKE_CONNECTOR_",
 )
 _SCRUBBED_ENV_KEYS = (
     "DATABASE_URL",
@@ -61,6 +62,7 @@ _SCRUBBED_ENV_KEYS = (
     "CELERY_BROKER_URL",
     "CELERY_DISCOVERY_QUEUE",
     "CELERY_WORKER_CONCURRENCY",
+    "JOBSPRINT_TEST_REDIS_URL",
 )
 def _fail(message: str) -> None:
     pytest.fail(message, pytrace=False)
@@ -734,6 +736,9 @@ class IntegrationTestConfig:
             "REDIS_URL": self.redis_url,
             "CELERY_BROKER_URL": self.redis_url,
             "CELERY_DISCOVERY_QUEUE": queue_name,
+            # Worker-side test-only barrier helpers use the same isolated test
+            # Redis target and can never inherit an ambient application URL.
+            "JOBSPRINT_TEST_REDIS_URL": self.redis_url,
         }
         if for_container:
             env: dict[str, str] = {
@@ -1132,6 +1137,65 @@ class RedisQueueHarness:
         self.config = config
         self.queue_name = queue_name
         self.client = client
+        self._active_barriers: list[Any] = []
+
+    def create_fake_connector_barrier(
+        self,
+        *,
+        provider: str,
+        board_identifier: str,
+        namespace: Optional[str] = None,
+    ) -> Any:
+        """Create a scoped Mode B barrier controller on this isolated Redis."""
+        from tests.integration.fake_connector_barrier import FakeConnectorBarrier
+
+        barrier_namespace = namespace or f"wp4{uuid.uuid4().hex[:16]}"
+        barrier = FakeConnectorBarrier(
+            client=self.client,
+            namespace=barrier_namespace,
+            provider=provider,
+            board_identifier=board_identifier,
+        )
+        self._active_barriers.append(barrier)
+        return barrier
+
+    @contextmanager
+    def fake_connector_barrier(
+        self,
+        *,
+        provider: str,
+        board_identifier: str,
+        namespace: Optional[str] = None,
+    ) -> Iterator[Any]:
+        """Context-managed barrier whose cleanup always releases the worker."""
+        barrier = self.create_fake_connector_barrier(
+            provider=provider,
+            board_identifier=board_identifier,
+            namespace=namespace,
+        )
+        try:
+            yield barrier
+        finally:
+            try:
+                barrier.cleanup()
+            finally:
+                if barrier in self._active_barriers:
+                    self._active_barriers.remove(barrier)
+
+    def release_all_fake_connector_barriers(self) -> None:
+        """Release every tracked barrier; preserve unacknowledged markers."""
+        barriers = list(self._active_barriers)
+        self._active_barriers.clear()
+        failures: list[str] = []
+        for barrier in barriers:
+            try:
+                barrier.cleanup()
+            except Exception as exc:
+                failures.append(type(exc).__name__)
+        if failures:
+            raise RuntimeError(
+                "Fake connector barrier cleanup failed: " + ", ".join(failures)
+            )
 
     def _assert_own_queue(self, queue_name: Optional[str]) -> str:
         target = self.queue_name if queue_name is None else queue_name
@@ -1358,7 +1422,12 @@ def integration_redis_fixture(
     try:
         yield harness
     finally:
+        barrier_error: Optional[BaseException] = None
         try:
+            try:
+                harness.release_all_fake_connector_barriers()
+            except BaseException as exc:
+                barrier_error = exc
             lifecycle = integration_test_state.worker_lifecycle
             if lifecycle is not None and not lifecycle.termination_confirmed:
                 raise RuntimeError(
@@ -1371,6 +1440,8 @@ def integration_redis_fixture(
                 client.close()
             except Exception:
                 pass
+        if barrier_error is not None:
+            raise barrier_error
 
 
 def _run_docker(args: Sequence[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess:
