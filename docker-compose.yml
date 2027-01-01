@@ -74,6 +74,26 @@ services:
       exec celery -A app.worker.celery_app:celery_app worker --loglevel=INFO"
     stop_grace_period: 60s
 
+  discovery-scheduler:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: jobsprint-discovery-scheduler
+    restart: unless-stopped
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+    command: >
+      sh -c "python -m app.cli.check_worker_readiness &&
+      exec python -m app.cli.run_scheduler"
+    stop_grace_period: 60s
+
   frontend:
     build:
       context: ./frontend

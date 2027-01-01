@@ -44,6 +44,7 @@ from app.services.source_eligibility import (
     dispatch_eligibility_reason,
     snapshot_from_source_row,
     sql_dispatch_eligible_predicate,
+    sql_provider_predicate,
     sql_source_discoverable_predicate,
 )
 from app.services.source_execution_lease_service import SourceExecutionLeaseService
@@ -252,6 +253,58 @@ def test_sql_eligibility_predicate_matches_python_snapshot(
     assert outcome.claim.ats_provider == "greenhouse"
     assert outcome.claim.board_identifier == "acme"
     assert outcome.claim.company_name == "Acme Corp"
+
+
+def test_sqlite_provider_filter_trims_only_edge_whitespace(
+    db_session, session_factory
+):
+    edge = _seed_source(
+        db_session,
+        provider=" \t\nGreenhouse\r\u00a0 ",
+        board="edge-whitespace",
+    )
+    internal_space = _seed_source(
+        db_session,
+        provider="green house",
+        board="internal-space",
+    )
+    internal_tab = _seed_source(
+        db_session,
+        provider="green\thouse",
+        board="internal-tab",
+    )
+    whitespace_only = _seed_source(
+        db_session,
+        provider=" \t\n\r\u00a0",
+        board="whitespace-only",
+    )
+    dialect = db_session.get_bind().dialect.name
+    assert dialect == "sqlite"
+
+    matched = set(
+        db_session.execute(
+            select(JobSource.id).where(
+                sql_provider_predicate(dialect=dialect, provider="greenhouse")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert matched == {edge.id}
+    assert snapshot_from_source_row(edge).ats_provider == "greenhouse"
+    assert snapshot_from_source_row(internal_space).ats_provider == "green house"
+    assert snapshot_from_source_row(internal_tab).ats_provider == "green\thouse"
+    assert snapshot_from_source_row(whitespace_only) is None
+
+    outcome = _service(session_factory).claim_next(provider=" \tGREENHOUSE\n")
+    assert outcome.status == "claimed"
+    assert outcome.claim is not None
+    assert outcome.claim.source_id == edge.id
+    assert outcome.claim.source_id not in {
+        internal_space.id,
+        internal_tab.id,
+        whitespace_only.id,
+    }
 
 
 def test_claim_order_uses_eligibility_then_uuid_tiebreak(db_session, session_factory):

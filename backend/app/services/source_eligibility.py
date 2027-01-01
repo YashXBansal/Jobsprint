@@ -10,14 +10,11 @@ Python ``str.strip()`` removes every Unicode whitespace/control character for
 which ``str.isspace()`` is true.  PostgreSQL's default ``TRIM``/``BTRIM`` only
 removes spaces unless an explicit character set is supplied, and SQLite's
 one-argument ``trim`` behaves similarly.  The SQL helpers below pass the
-explicit Python whitespace character set to PostgreSQL ``btrim``.  SQLite
-builds a portable ``replace`` chain that removes every Python whitespace
-character because the two-argument ``trim`` form is only available on newer
-SQLite builds; the resulting nonblank predicate is equivalent to Python
-``str.strip()`` being nonempty.  Other SQL dialects fall back to one-argument
-``trim`` (space-only), which is a documented dialect limitation; they are not
-approved production targets for the dispatcher's starvation-resistance
-guarantee.
+explicit Python whitespace character set to PostgreSQL ``btrim`` and to
+SQLite ``trim``, which remove only leading/trailing characters and preserve
+internal whitespace.  Other SQL dialects fall back to one-argument ``trim``
+(space-only), which is a documented dialect limitation; they are not approved
+production targets for the dispatcher's starvation-resistance guarantee.
 """
 
 from __future__ import annotations
@@ -186,18 +183,15 @@ def sql_trimmed_whitespace_expression(column, *, dialect: str):
     """Return a SQL expression with Python-equivalent whitespace handling.
 
     PostgreSQL trims every Python whitespace character from both ends with
-    ``btrim``.  SQLite removes every Python whitespace character with a
-    portable ``replace`` chain (version-independent; two-argument ``trim`` is
-    not available on older SQLite builds).  In both cases the expression is
-    empty exactly when Python's ``str.strip()`` result is empty.
+    ``btrim``.  SQLite trims the same explicit character set from both ends
+    with three-argument ``trim(X, Y)``, preserving internal whitespace just
+    like Python ``str.strip()``.  In both cases the expression is empty
+    exactly when Python's ``str.strip()`` result is empty.
     """
     if dialect == "postgresql":
         return func.btrim(column, PYTHON_WHITESPACE_CHARS)
     if dialect == "sqlite":
-        expression = column
-        for character in PYTHON_WHITESPACE_CHARS:
-            expression = func.replace(expression, character, "")
-        return expression
+        return func.trim(column, PYTHON_WHITESPACE_CHARS)
     # Documented fallback limitation: only space characters are trimmed.
     return func.trim(column)
 
@@ -253,6 +247,24 @@ def sql_dispatch_eligible_predicate(
             DiscoveryRun.status == "running",
         )
         .exists(),
+    )
+
+
+def normalize_provider_filter(value: object) -> str:
+    """Validate and normalize an explicit provider filter value."""
+    if not isinstance(value, str):
+        raise ValueError("provider must be a non-empty string.")
+    cleaned = value.strip().lower()
+    if not cleaned:
+        raise ValueError("provider must be a non-empty string.")
+    return cleaned
+
+
+def sql_provider_predicate(*, dialect: str, provider: str):
+    """Exact normalized provider match mirroring ``snapshot_from_source_row``."""
+    return (
+        func.lower(sql_trimmed_whitespace_expression(JobSource.ats_provider, dialect=dialect))
+        == provider
     )
 
 

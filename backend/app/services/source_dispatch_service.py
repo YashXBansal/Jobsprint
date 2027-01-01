@@ -40,9 +40,11 @@ from app.services.source_eligibility import (
     clean_optional_str,
     dispatch_eligibility_reason,
     normalize_api_region,
+    normalize_provider_filter,
     rotation_key_expression,
     snapshot_from_source_row,
     sql_dispatch_eligible_predicate,
+    sql_provider_predicate,
 )
 
 
@@ -647,6 +649,7 @@ class SourceDispatchService:
         batch_id: Optional[uuid.UUID] = None,
         *,
         exclude_source_ids: Optional[Iterable[uuid.UUID]] = None,
+        provider: Optional[str] = None,
     ) -> ClaimNextOutcome:
         """Claim at most one eligible source for dispatch.
 
@@ -654,7 +657,14 @@ class SourceDispatchService:
         ``FOR UPDATE OF job_sources SKIP LOCKED LIMIT 1`` and revalidates after
         locking. SQLite runs the same deterministic ordered lookup as a
         functional fallback without concurrency guarantees.
+
+        When ``provider`` is supplied, only eligible sources whose normalized
+        ``ats_provider`` matches that value are considered. All other
+        due-source, claim, lease, and running-run rules are unchanged.
         """
+        normalized_provider = (
+            normalize_provider_filter(provider) if provider is not None else None
+        )
         if batch_id is None:
             batch_id = uuid.uuid4()
         elif not isinstance(batch_id, uuid.UUID):
@@ -678,13 +688,15 @@ class SourceDispatchService:
                     skipped_non_dispatchable=mismatch_skips,
                 )
             try:
-                outcome = self._claim_next_tx(
-                    batch_id,
+                tx_kwargs = dict(
                     excluded=excluded,
                     after_due=after_due,
                     after_key=after_key,
                     after_id=after_id,
                 )
+                if normalized_provider is not None:
+                    tx_kwargs["provider"] = normalized_provider
+                outcome = self._claim_next_tx(batch_id, **tx_kwargs)
                 if mismatch_skips and outcome.status == "claimed":
                     return ClaimNextOutcome(
                         status="claimed",
@@ -759,6 +771,7 @@ class SourceDispatchService:
         after_due: Optional[datetime],
         after_key: Optional[datetime],
         after_id: Optional[uuid.UUID],
+        provider: Optional[str] = None,
     ) -> ClaimNextOutcome:
         session = self._session_factory()
         try:
@@ -791,6 +804,10 @@ class SourceDispatchService:
                         )
                     )
                 )
+                if provider is not None:
+                    stmt = stmt.where(
+                        sql_provider_predicate(dialect=dialect, provider=provider)
+                    )
                 if excluded:
                     stmt = stmt.where(JobSource.id.notin_(list(excluded)))
                 if (
@@ -1494,13 +1511,20 @@ class SourceDispatchService:
         self,
         limit: int,
         publisher: DispatchPublisher,
+        *,
+        provider: Optional[str] = None,
     ) -> DispatchBatchSummary:
         """Rolling claim-one/publish-one dispatch, up to ``limit`` claims.
 
         Each claim is committed before publisher I/O and marked/released before
-        the next candidate is claimed. No bulk pre-reservation occurs.
+        the next candidate is claimed. No bulk pre-reservation occurs. When
+        ``provider`` is supplied, selection is restricted to that normalized
+        provider; all claim, publication, and expiry behavior is unchanged.
         """
         validated_limit = self._validate_limit(limit)
+        normalized_provider = (
+            normalize_provider_filter(provider) if provider is not None else None
+        )
         if publisher is None or not callable(getattr(publisher, "publish", None)):
             raise ValueError("publisher with a callable publish(claim) is required.")
         batch_id = uuid.uuid4()
@@ -1512,6 +1536,7 @@ class SourceDispatchService:
             outcome = self.claim_next(
                 batch_id=batch_id,
                 exclude_source_ids=seen_source_ids,
+                provider=normalized_provider,
             )
             if outcome.status != "claimed" or outcome.claim is None:
                 stopped_reason = outcome.error or outcome.status
