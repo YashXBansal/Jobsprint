@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -39,6 +40,7 @@ from .conftest import (
     RedisQueueHarness,
     WorkerHandle,
     WorkerLifecycle,
+    _parse_redis_target,
 )
 
 
@@ -865,14 +867,59 @@ def _wait_for_lock_wait(
         ) from exc
 
 
+def _assert_isolated_publisher_write_broker(
+    celery_app: Any,
+    config: IntegrationTestConfig,
+) -> None:
+    """Prove the effective Celery write connection targets only test Redis.
+
+    Celery's ``Settings.broker_url`` property consults ambient
+    ``CELERY_BROKER_URL`` before configured values, and
+    ``Settings.broker_write_url`` consults ``CELERY_BROKER_WRITE_URL`` first.
+    Resolve the actual connection object Celery would use for publication
+    without connecting, then compare its logical Redis target with the
+    validated isolated test URL.  Errors intentionally expose no URL,
+    credentials, or raw environment values.
+    """
+    expected = _parse_redis_target(config.redis_url)
+    try:
+        connection = celery_app.connection_for_write()
+        effective_uri = connection.as_uri(include_password=False)
+        actual = _parse_redis_target(effective_uri)
+    except Exception:
+        raise AssertionError(
+            "Isolated publisher could not prove an isolated Redis write target."
+        ) from None
+    if actual != expected:
+        raise AssertionError(
+            "Isolated publisher effective write broker does not match the "
+            "configured isolated test Redis target."
+        )
+
+
 def _make_isolated_publisher(config: IntegrationTestConfig, queue_name: str) -> Any:
     from celery import Celery
 
     from app.worker.dispatch_publisher import CeleryDispatchPublisher
 
-    celery_app = Celery("jobsprint.wp3c.publisher", broker=config.redis_url)
+    class _IsolatedPublisherCelery(Celery):
+        def send_task(self, *args: Any, **kwargs: Any) -> Any:
+            # Fail closed before every publication attempt if ambient
+            # environment or later mutation redirects the write connection.
+            _assert_isolated_publisher_write_broker(self, config)
+            return super().send_task(*args, **kwargs)
+
+    celery_app = _IsolatedPublisherCelery(
+        "jobsprint.wp3c.publisher",
+        broker=config.redis_url,
+    )
     celery_app.conf.update(
         broker_url=config.redis_url,
+        # Explicit write/read URLs take precedence over CELERY_BROKER_URL in
+        # Celery's Settings properties; the pre-publish validation also
+        # rejects ambient CELERY_BROKER_WRITE_URL mismatches fail-closed.
+        broker_write_url=config.redis_url,
+        broker_read_url=config.redis_url,
         task_always_eager=False,
         task_default_queue=queue_name,
         task_publish_retry=False,
@@ -883,6 +930,7 @@ def _make_isolated_publisher(config: IntegrationTestConfig, queue_name: str) -> 
         result_serializer="json",
         event_serializer="json",
     )
+    _assert_isolated_publisher_write_broker(celery_app, config)
     return CeleryDispatchPublisher(celery_app, queue_name=queue_name)
 
 
@@ -1712,6 +1760,93 @@ def test_publisher_redacts_task_repr_and_disables_result_storage(
     assert app.conf.task_ignore_result is True
     assert app.conf.result_backend is None
     assert execute_claimed_source.ignore_result is True
+
+
+def test_isolated_publisher_cannot_be_redirected_by_ambient_broker_env(
+    monkeypatch: pytest.MonkeyPatch,
+    integration_test_config: IntegrationTestConfig,
+    integration_queue_name: str,
+) -> None:
+    from app.worker.dispatch_publisher import CeleryDispatchPublisher
+
+    poison_url = "redis://127.0.0.1:1/1"
+    expected_target = _parse_redis_target(integration_test_config.redis_url)
+    poison_target = _parse_redis_target(poison_url)
+    assert expected_target != poison_target, (
+        "Isolated test Redis must not share the poison endpoint target."
+    )
+
+    connection_attempts: list[Any] = []
+
+    def forbidden_connect(sock: Any, address: Any, *args: Any, **kwargs: Any) -> None:
+        del sock, args, kwargs
+        connection_attempts.append(address)
+        raise AssertionError(
+            "Isolated publisher test attempted an unexpected network connection."
+        )
+
+    def forbidden_create_connection(address: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        connection_attempts.append(address)
+        raise AssertionError(
+            "Isolated publisher test attempted an unexpected network connection."
+        )
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden_connect)
+    monkeypatch.setattr(socket, "create_connection", forbidden_create_connection)
+    monkeypatch.delenv("CELERY_BROKER_WRITE_URL", raising=False)
+    monkeypatch.delenv("CELERY_BROKER_READ_URL", raising=False)
+    # Set the poison variable before helper construction so constructor-time
+    # resolution is exercised, not merely a later publish call.
+    monkeypatch.setenv("CELERY_BROKER_URL", poison_url)
+
+    publisher = _make_isolated_publisher(
+        integration_test_config,
+        integration_queue_name,
+    )
+    assert isinstance(publisher, CeleryDispatchPublisher)
+    effective_uri = publisher._celery_app.connection_for_write().as_uri(
+        include_password=False
+    )
+    effective_target = _parse_redis_target(effective_uri)
+    assert effective_target == expected_target
+    assert effective_target != poison_target
+    assert connection_attempts == []
+
+    publication_attempted = False
+    original_producer_or_acquire = publisher._celery_app.producer_or_acquire
+
+    def guarded_producer_or_acquire(*args: Any, **kwargs: Any) -> Any:
+        nonlocal publication_attempted
+        publication_attempted = True
+        return original_producer_or_acquire(*args, **kwargs)
+
+    monkeypatch.setattr(
+        publisher._celery_app,
+        "producer_or_acquire",
+        guarded_producer_or_acquire,
+    )
+    # A mismatched effective write broker must fail closed before the real
+    # Celery send path (and therefore before any publication or connection).
+    monkeypatch.setenv("CELERY_BROKER_WRITE_URL", poison_url)
+    with pytest.raises(AssertionError, match="Isolated publisher"):
+        _assert_isolated_publisher_write_broker(
+            publisher._celery_app,
+            integration_test_config,
+        )
+    outcome = publisher.publish(
+        SimpleNamespace(
+            source_id=uuid.uuid4(),
+            claim_token="test-only-claim-token",
+            dispatch_version=1,
+        )
+    )
+    assert outcome.status.value == "ambiguous"
+    assert publication_attempted is False
+    assert connection_attempts == []
+    poison_address = (poison_target[0], poison_target[2])
+    assert poison_address not in connection_attempts
 
 
 def test_unreachable_broker_is_ambiguous_without_republish(

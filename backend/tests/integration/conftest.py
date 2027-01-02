@@ -46,6 +46,7 @@ DEFAULT_WORKER_COMMAND = (
     "worker",
     "--loglevel=INFO",
 )
+DEFAULT_SCHEDULER_COMMAND = ("python", "-m", "app.cli.run_scheduler")
 ACK_LOSS_SHORT_TTL_ENV = {
     "DISCOVERY_DISPATCH_PUBLISH_ATTEMPT_BUDGET_SECONDS": "1.0",
     "DISCOVERY_DISPATCH_RESERVATION_TTL_SECONDS": "10.0",
@@ -53,6 +54,12 @@ ACK_LOSS_SHORT_TTL_ENV = {
 }
 _SCRUBBED_ENV_PREFIXES = (
     "DISCOVERY_DISPATCH_",
+    "DISCOVERY_SCHEDULER_",
+    "DISCOVERY_SUCCESS_",
+    "DISCOVERY_PROVIDER_SUCCESS_",
+    "DISCOVERY_MIN_POLL_",
+    "DISCOVERY_MAX_POLL_",
+    "DISCOVERY_RETRY_",
     "WORKER_READINESS_",
     "WP4_FAKE_CONNECTOR_",
 )
@@ -2031,6 +2038,34 @@ class WorkerLifecycle:
                 f"exit_code={exit_code!r}); call handle.logs() for sanitized logs."
             ) from exc
         return handle
+
+    def start_scheduler_container(
+        self,
+        *,
+        image: str = DEFAULT_WORKER_IMAGE,
+        extra_env: Optional[Mapping[str, str]] = None,
+        command: Optional[Sequence[str]] = None,
+        name: Optional[str] = None,
+        network: str = "host",
+        grace_seconds: float = 10.0,
+        timeout_seconds: float = 30.0,
+    ) -> WorkerHandle:
+        """Start the dedicated scheduler CLI as a tracked Linux container.
+
+        Reuses the existing container handle, isolated environment, reverse
+        registration teardown (scheduler registered before worker is stopped
+        after it), and termination-confirmation semantics.
+        """
+        scheduler_command = list(command or DEFAULT_SCHEDULER_COMMAND)
+        return self.start_container(
+            image=image,
+            extra_env=extra_env,
+            command=scheduler_command,
+            name=name or f"jobsprint-wp4-u2-scheduler-{uuid.uuid4().hex[:12]}",
+            network=network,
+            grace_seconds=grace_seconds,
+            timeout_seconds=timeout_seconds,
+        )
 
     def start_process(
         self,
